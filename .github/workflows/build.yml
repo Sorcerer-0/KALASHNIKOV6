@@ -58,6 +58,15 @@ jobs:
           ARCH=arm64 ./common/scripts/kconfig/merge_config.sh -m -O "$OUT" \
             "$OUT/.config" \
             kernel_device_modules-6.6/arch/arm64/configs/mgk_64_k66_defconfig
+
+          # Fix CONFIG_MODULE_SIG_KEY path (avoid /certs/mtk_signing_key.pem)
+          if [ -f "$PWD/kernel_device_modules-6.6/certs/mtk_signing_key.pem" ]; then
+            SIG_KEY="$PWD/kernel_device_modules-6.6/certs/mtk_signing_key.pem"
+          else
+            SIG_KEY="certs/signing_key.pem"
+          fi
+          ./common/scripts/config --file "$OUT/.config" --set-str MODULE_SIG_KEY "$SIG_KEY"
+
           make -C common $MAKE_ARGS olddefconfig
 
           # Prepare kernel headers/scripts and build Image
