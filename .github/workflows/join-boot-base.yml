@@ -1,4 +1,4 @@
-name: Join boot_base.img.gz
+name: Join boot_base and twrp_base
 
 on:
   workflow_dispatch:
@@ -12,25 +12,47 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract, join, verify MD5 and commit
+      - name: Extract, join, verify MD5 and commit both
         run: |
           set -e
-          mkdir -p /tmp/boot_parts
-          unzip -o .github/boot_base_part1.zip -d /tmp/boot_parts
-          unzip -o .github/boot_base_part2.zip -d /tmp/boot_parts
+          mkdir -p /tmp/base_parts
+          CHANGED=0
 
-          cat /tmp/boot_parts/boot_base.img.gz.partaa \
-              /tmp/boot_parts/boot_base.img.gz.partab \
-              > .github/boot_base.img.gz
+          if [ -f .github/boot_base_part1.zip ] && [ -f .github/boot_base_part2.zip ]; then
+            echo "=== Joining boot_base.img.gz (OrangeFox) ==="
+            unzip -o .github/boot_base_part1.zip -d /tmp/base_parts
+            unzip -o .github/boot_base_part2.zip -d /tmp/base_parts
+            cat /tmp/base_parts/boot_base.img.gz.partaa \
+                /tmp/base_parts/boot_base.img.gz.partab \
+                > .github/boot_base.img.gz
+            echo "fb7448ac99f29e6338982b69f450ad57  .github/boot_base.img.gz" | md5sum -c -
+            rm -f .github/boot_base_part1.zip .github/boot_base_part2.zip
+            git add .github/boot_base.img.gz
+            git add -u .github/boot_base_part1.zip .github/boot_base_part2.zip
+            CHANGED=1
+          fi
 
-          echo "fb7448ac99f29e6338982b69f450ad57  .github/boot_base.img.gz" | md5sum -c -
-          ls -lh .github/boot_base.img.gz
+          if [ -f .github/twrp_base_part1.zip ] && [ -f .github/twrp_base_part2.zip ]; then
+            echo "=== Joining twrp_base.img.gz (TWRP) ==="
+            unzip -o .github/twrp_base_part1.zip -d /tmp/base_parts
+            unzip -o .github/twrp_base_part2.zip -d /tmp/base_parts
+            cat /tmp/base_parts/twrp_base.img.gz.partaa \
+                /tmp/base_parts/twrp_base.img.gz.partab \
+                > .github/twrp_base.img.gz
+            echo "ecbdb0fb7d8d8184f074ee0a5af0eb64  .github/twrp_base.img.gz" | md5sum -c -
+            rm -f .github/twrp_base_part1.zip .github/twrp_base_part2.zip
+            git add .github/twrp_base.img.gz
+            git add -u .github/twrp_base_part1.zip .github/twrp_base_part2.zip
+            CHANGED=1
+          fi
 
-          rm -f .github/boot_base_part1.zip .github/boot_base_part2.zip
+          ls -lh .github/*.img.gz || true
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .github/boot_base.img.gz
-          git add -u .github/boot_base_part1.zip .github/boot_base_part2.zip
-          git commit -m "chore: join boot_base.img.gz in .github/"
-          git push
+          if [ "$CHANGED" -eq 1 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "chore: join boot_base.img.gz and twrp_base.img.gz in .github/"
+            git push
+          else
+            echo "No split zip parts found in .github/"
+          fi
