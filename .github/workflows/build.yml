@@ -1,4 +1,4 @@
-name: Build MTK 6.6 + DTB + Header v2 (stage 3)
+name: Build MTK 6.6 + BlazeCore Pack (stage 4)
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ jobs:
       - name: Install repo and build deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev python3 device-tree-compiler
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev lz4 python3 python-is-python3 device-tree-compiler zip
           mkdir -p "$HOME/bin"
           curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
           chmod +x "$HOME/bin/repo"
@@ -40,7 +40,7 @@ jobs:
         working-directory: ack
         run: ln -sfn common kernel-6.6
 
-      - name: Build GKI + MTK modules + DTBs + Header v2 test boot.img
+      - name: Build GKI + MTK modules + DTB
         working-directory: ack
         run: |
           set -o pipefail
@@ -73,13 +73,28 @@ jobs:
           else
             SIG_KEY="certs/signing_key.pem"
           fi
+
+          # Enable verified x6831 MT6768 charger, TCPC, battery, and LZMA/XZ ramdisk flags
           ./common/scripts/config --file "$OUT/.config" \
             --set-str MODULE_SIG_KEY "$SIG_KEY" \
-            --disable WERROR
+            --disable WERROR \
+            --module CHARGER_RT9471 \
+            --module CHARGER_RT9759 \
+            --module MTK_CHARGER \
+            --module BATTERY_MT6358 \
+            --module MTK_CHARGER_TYPE_DETECT \
+            --module MTK_PUMP_EXPRESS_50_SUPPORT \
+            --module MTK_PUMP_EXPRESS_50_PLUS_SUPPORT \
+            --module TCPC_CLASS \
+            --module TCPC_RT1711H \
+            --enable RD_XZ
 
           make -C common $MAKE_ARGS olddefconfig
 
-          # Build Image + in-tree modules (generates $OUT/Module.symvers)
+          echo "=== Verifying x6831 config flags after olddefconfig ==="
+          grep -E "^#? ?CONFIG_(CHARGER_RT9471|CHARGER_RT9759|MTK_CHARGER|BATTERY_MT6358|MTK_CHARGER_TYPE_DETECT|MTK_PUMP_EXPRESS_50|TCPC_CLASS|TCPC_RT1711H|RD_XZ)" "$OUT/.config" || true
+
+          # Build Image + Image.gz + in-tree modules (generates $OUT/Module.symvers)
           make -C common $MAKE_ARGS -j$(nproc) Image Image.gz modules
 
           # Build MTK device modules
@@ -95,7 +110,7 @@ jobs:
           MOD_RC=${PIPESTATUS[0]}
           set -e
 
-          # Compile MT6768 / k69v1_64 DTBs using clang preprocessor + dtc
+          # Compile MT6768 / k69v1_64 DTBs
           DTS_DIR="$MOD_DIR/arch/arm64/boot/dts/mediatek"
           DTC_LOG="$GITHUB_WORKSPACE/dist/dtb_build.log"
           : > "$DTC_LOG"
@@ -118,65 +133,121 @@ jobs:
                 dtc -@ -I dts -O dtb -Wno-unit_address_vs_reg -Wno-avoid_unnecessary_addr_size \
                   -Wno-alias_paths -Wno-graph_child_address -Wno-simple_bus_reg \
                   -o "$OUT_DTB" "$PP_DTS" 2>> "$DTC_LOG"
-                DTC_RC=$?
-                echo "${dts_name}.dtb status: $DTC_RC" | tee -a "$DTC_LOG"
+                echo "${dts_name}.dtb status: $?" | tee -a "$DTC_LOG"
               else
                 echo "${dts_name}.dts preprocess failed: $CPP_RC" | tee -a "$DTC_LOG"
               fi
               set -e
-            else
-              echo "Missing $SRC_DTS" | tee -a "$DTC_LOG"
             fi
           done
 
-          # Build Header v2 test boot.img using exact CY-X6831-V7520 boot_hdr.bin params
+          echo "=== dtb_build.log (tail 30) ==="
+          tail -n 30 "$DTC_LOG" || true
+
           cp "$OUT/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/dist/" || true
           cp "$OUT/arch/arm64/boot/Image.gz" "$GITHUB_WORKSPACE/dist/" || true
           cp "$OUT/.config" "$GITHUB_WORKSPACE/dist/.config" || true
-          find "$MOD_DIR" -name "*.ko" -exec cp {} "$GITHUB_WORKSPACE/dist/ko/" \;
+          find "$MOD_DIR" "$OUT/drivers/power/supply" -name "*.ko" -exec cp {} "$GITHUB_WORKSPACE/dist/ko/" \; 2>/dev/null || true
           ls -lh "$GITHUB_WORKSPACE/dist/ko/" > "$GITHUB_WORKSPACE/dist/modules_list.txt" || true
 
-          if [ -f "$GITHUB_WORKSPACE/dist/dtb/mt6768.dtb" ]; then
-            echo "=== Packing Header v2 verification boot image (NO ramdisk - do NOT flash) ==="
-            curl -fsSL https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py?format=TEXT \
-              | base64 -d > "$PWD/out/mkbootimg.py"
-            touch "$PWD/out/empty_ramdisk"
-            python3 "$PWD/out/mkbootimg.py" \
-              --header_version 2 \
-              --kernel "$GITHUB_WORKSPACE/dist/Image.gz" \
-              --ramdisk "$PWD/out/empty_ramdisk" \
-              --dtb "$GITHUB_WORKSPACE/dist/dtb/mt6768.dtb" \
-              --pagesize 2048 \
-              --base 0x40000000 \
-              --kernel_offset 0x00080000 \
-              --ramdisk_offset 0x07c80000 \
-              --tags_offset 0x0bc80000 \
-              --dtb_offset 0x0bc80000 \
-              --board "CY-X6831-V7520" \
-              --os_version 12.0.0 \
-              --os_patch_level 2024-06 \
-              --cmdline "bootopt=64S3,32N2,64N2 buildvariant=user" \
-              -o "$GITHUB_WORKSPACE/dist/boot-v2-test-noramdisk.img"
-            ls -lh "$GITHUB_WORKSPACE/dist/boot-v2-test-noramdisk.img"
-          fi
-
-          echo "=== DTB outputs ==="
-          ls -lh "$GITHUB_WORKSPACE/dist/dtb/" || true
+          echo "=== Key x6831 .ko check ==="
+          grep -iE "rt9471|rt9759|rt1711|pe5|ilitek|mtk_charger|mtk_battery|mt6358" "$GITHUB_WORKSPACE/dist/modules_list.txt" || true
           echo "Modules build exit code: $MOD_RC"
           echo "Built .ko count: $(find "$GITHUB_WORKSPACE/dist/ko" -name '*.ko' | wc -l)"
-          exit 0
+          ls -lh "$GITHUB_WORKSPACE/dist/Image.gz" "$GITHUB_WORKSPACE/dist/dtb/" || true
 
-      - name: Upload Stage 3 output & logs
+      - name: Package AnyKernel3 ZIP (BlazeCore style)
+        env:
+          RUN: ${{ github.run_number }}
+        run: |
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3 /tmp/ak3
+          rm -rf /tmp/ak3/.git /tmp/ak3/README.md /tmp/ak3/modules /tmp/ak3/ramdisk /tmp/ak3/patch
+          cp "$GITHUB_WORKSPACE/dist/Image.gz" /tmp/ak3/Image.gz
+          if [ -f "$GITHUB_WORKSPACE/dist/dtb/mt6768.dtb" ]; then
+            cp "$GITHUB_WORKSPACE/dist/dtb/mt6768.dtb" /tmp/ak3/dtb
+          fi
+          cat << 'AK3EOF' > /tmp/ak3/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          properties() { '
+          kernel.string=BlazeCore 6.6 Kernel (TEST) - X6831
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=Infinix-X6831
+          device.name2=X6831
+          device.name3=NovaX
+          device.name4=hot30
+          device.name5=x6831
+          supported.versions=12 - 18
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=xz;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          ui_print "--------------------------------------------";
+          ui_print "   BLAZECORE 6.6 TEST KERNEL - X6831        ";
+          ui_print "--------------------------------------------";
+          dump_boot;
+          write_boot;
+          AK3EOF
+          cd /tmp/ak3
+          zip -r9 "$GITHUB_WORKSPACE/dist/BlazeCore-6.6-r${RUN}.zip" ./*
+
+      - name: Package Header v2 boot.img (OrangeFox and TWRP)
+        env:
+          RUN: ${{ github.run_number }}
+        run: |
+          python3 - <<'EOF'
+          import gzip, lzma, struct, os
+          kernel = open('dist/Image.gz', 'rb').read()
+          new_dtb = open('dist/dtb/mt6768.dtb', 'rb').read() if os.path.exists('dist/dtb/mt6768.dtb') else None
+          up = lambda n: (n + 2047) // 2048 * 2048
+          pad = lambda b: b + bytes(up(len(b)) - len(b))
+          for base, name in (('boot_base', 'OrangeFox'), ('twrp_base', 'TWRP')):
+              path = f'ack/kernel_device_modules-6.6/.github/{base}.img.gz'
+              if not os.path.exists(path):
+                  print(f'Skipping {name}: {path} not found')
+                  continue
+              d = gzip.open(path).read()
+              ks, rs = struct.unpack_from('<I', d, 8)[0], struct.unpack_from('<I', d, 16)[0]
+              assert d[:8] == b'ANDROID!' and struct.unpack_from('<I', d, 36)[0] == 2048
+              assert struct.unpack_from('<I', d, 40)[0] == 2
+              ro = 2048 + up(ks)
+              ramdisk = lzma.compress(gzip.decompress(d[ro:ro + rs]), check=lzma.CHECK_CRC32)
+              head = bytearray(d[:2048])
+              dtb_size = struct.unpack_from('<I', d, 1648)[0]
+              dtb = new_dtb if new_dtb else d[ro + up(rs):ro + up(rs) + dtb_size]
+              struct.pack_into('<I', head, 8, len(kernel))
+              struct.pack_into('<I', head, 16, len(ramdisk))
+              struct.pack_into('<I', head, 1648, len(dtb))
+              img = bytes(head) + pad(kernel) + pad(ramdisk) + pad(dtb)
+              print(f'{name}: kernel={len(kernel)} ramdisk={len(ramdisk)} dtb={len(dtb)} total={len(img)} bytes')
+              if len(img) > 33554432:
+                  print(f'WARNING: {name} boot image ({len(img)} bytes) exceeds 32 MiB partition limit!')
+              open(f'dist/BlazeCore-6.6-r{os.environ["RUN"]}-boot-{name}.img', 'wb').write(img)
+          EOF
+
+      - name: Upload Stage 4 output & logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mtk-6.6-stage3
+          name: mtk-6.6-stage4
           path: |
+            dist/BlazeCore-6.6-*
             dist/mtk_modules_build.log
             dist/dtb_build.log
             dist/modules_list.txt
             dist/.config
             dist/Image*
             dist/dtb/*.dtb
-            dist/boot-v2-test-noramdisk.img
             dist/ko/*.ko
