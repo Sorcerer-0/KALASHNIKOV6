@@ -27,7 +27,7 @@ jobs:
                 > .github/boot_base.img.gz
             echo "fb7448ac99f29e6338982b69f450ad57  .github/boot_base.img.gz" | md5sum -c -
             rm -f .github/boot_base_part1.zip .github/boot_base_part2.zip
-            git add .github/boot_base.img.gz
+            git add -f .github/boot_base.img.gz
             git add -u .github/boot_base_part1.zip .github/boot_base_part2.zip
             CHANGED=1
           fi
@@ -41,7 +41,7 @@ jobs:
                 > .github/twrp_base.img.gz
             echo "ecbdb0fb7d8d8184f074ee0a5af0eb64  .github/twrp_base.img.gz" | md5sum -c -
             rm -f .github/twrp_base_part1.zip .github/twrp_base_part2.zip
-            git add .github/twrp_base.img.gz
+            git add -f .github/twrp_base.img.gz
             git add -u .github/twrp_base_part1.zip .github/twrp_base_part2.zip
             CHANGED=1
           fi
