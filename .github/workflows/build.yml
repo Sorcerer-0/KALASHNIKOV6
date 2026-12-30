@@ -1,4 +1,4 @@
-name: Build MTK 6.6 modules (stage 2.3)
+name: Build MTK 6.6 modules (stage 2.4)
 
 on:
   workflow_dispatch:
@@ -52,7 +52,11 @@ jobs:
 
           OUT="$PWD/out"
           MOD_DIR="$PWD/kernel_device_modules-6.6"
+          MOD_REL="../kernel_device_modules-6.6"
           MAKE_ARGS="ARCH=arm64 LLVM=1 LLVM_IAS=1 O=$OUT KCONFIG_EXT_PREFIX=$MOD_DIR/"
+
+          # Strip hardcoded -Werror from MTK Kbuild so warnings don't abort builds
+          sed -i 's/-Werror//g' "$MOD_DIR/Kbuild"
 
           # Base GKI config + merge MTK mgk_64_k66_defconfig
           make -C common $MAKE_ARGS gki_defconfig
@@ -80,15 +84,15 @@ jobs:
 
           ls -lh "$OUT/Module.symvers"
 
-          # Build MTK device modules (-k keeps going to collect all errors at once)
+          # Build MTK device modules using RELATIVE M= so $(srctree)/$(src)/inc resolves properly!
           set +e
           make -C common $MAKE_ARGS -j$(nproc) -k \
-            M="$MOD_DIR" \
-            DEVICE_MODULES_REL_DIR="../kernel_device_modules-6.6" \
-            GKI_DEVICE_MODULES_REL_DIR="../kernel_device_modules-6.6" \
+            M="$MOD_REL" \
+            DEVICE_MODULES_REL_DIR="$MOD_REL" \
+            GKI_DEVICE_MODULES_REL_DIR="$MOD_REL" \
             DEVICE_MODULES_PATH="$MOD_DIR" \
             DEVCIE_MODULES_INCLUDE="-I$MOD_DIR/include" \
-            KCFLAGS="-Wno-error=macro-redefined -Wno-error -I$MOD_DIR/include" \
+            KCFLAGS="-Wno-error" \
             KBUILD_EXTRA_SYMBOLS="$OUT/Module.symvers" \
             modules 2>&1 | tee "$GITHUB_WORKSPACE/dist/mtk_modules_build.log"
           MOD_RC=${PIPESTATUS[0]}
@@ -110,7 +114,7 @@ jobs:
           echo "Built .ko count: $(find "$GITHUB_WORKSPACE/dist/ko" -name '*.ko' | wc -l)"
           exit 0
 
-      - name: Upload Stage 2.3 output & logs
+      - name: Upload Stage 2.4 output & logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
