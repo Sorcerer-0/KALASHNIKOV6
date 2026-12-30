@@ -1,4 +1,4 @@
-name: Build MTK 6.6 modules (stage 2.5)
+name: Build MTK 6.6 modules (stage 2.6)
 
 on:
   workflow_dispatch:
@@ -88,7 +88,7 @@ jobs:
 
           ls -lh "$OUT/Module.symvers"
 
-          # Build MTK device modules using RELATIVE M= so $(srctree)/$(src)/inc resolves properly
+          # Build MTK device modules using RELATIVE M= (Kbuild loads $OUT/Module.symvers automatically!)
           set +e
           make -C common $MAKE_ARGS -j$(nproc) -k \
             M="$MOD_REL" \
@@ -97,7 +97,6 @@ jobs:
             DEVICE_MODULES_PATH="$MOD_DIR" \
             DEVCIE_MODULES_INCLUDE="-I$MOD_DIR/include" \
             KCFLAGS="-Wno-error -Wno-macro-redefined" \
-            KBUILD_EXTRA_SYMBOLS="$OUT/Module.symvers" \
             modules 2>&1 | tee "$GITHUB_WORKSPACE/dist/mtk_modules_build.log"
           MOD_RC=${PIPESTATUS[0]}
           set -e
@@ -118,7 +117,7 @@ jobs:
           echo "Built .ko count: $(find "$GITHUB_WORKSPACE/dist/ko" -name '*.ko' | wc -l)"
           exit 0
 
-      - name: Upload Stage 2.5 output & logs
+      - name: Upload Stage 2.6 output & logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
