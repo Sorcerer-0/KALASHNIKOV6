@@ -1,0 +1,36 @@
+name: Join boot_base.img.gz
+
+on:
+  workflow_dispatch:
+
+jobs:
+  join:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract, join, verify MD5 and commit
+        run: |
+          set -e
+          mkdir -p /tmp/boot_parts
+          unzip -o .github/boot_base_part1.zip -d /tmp/boot_parts
+          unzip -o .github/boot_base_part2.zip -d /tmp/boot_parts
+
+          cat /tmp/boot_parts/boot_base.img.gz.partaa \
+              /tmp/boot_parts/boot_base.img.gz.partab \
+              > .github/boot_base.img.gz
+
+          echo "fb7448ac99f29e6338982b69f450ad57  .github/boot_base.img.gz" | md5sum -c -
+          ls -lh .github/boot_base.img.gz
+
+          rm -f .github/boot_base_part1.zip .github/boot_base_part2.zip
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/boot_base.img.gz
+          git add -u .github/boot_base_part1.zip .github/boot_base_part2.zip
+          git commit -m "chore: join boot_base.img.gz in .github/"
+          git push
