@@ -1,4 +1,4 @@
-name: Build MTK 6.6 modules (stage 2.1)
+name: Build MTK 6.6 modules (stage 2.2)
 
 on:
   workflow_dispatch:
@@ -52,7 +52,7 @@ jobs:
 
           OUT="$GITHUB_WORKSPACE/out"
           MOD_DIR="$PWD/kernel_device_modules-6.6"
-          MAKE_ARGS="ARCH=arm64 LLVM=1 LLVM_IAS=1 O=$OUT"
+          MAKE_ARGS="ARCH=arm64 LLVM=1 LLVM_IAS=1 O=$OUT KCONFIG_EXT_PREFIX=$MOD_DIR/"
 
           # Base GKI config + merge MTK mgk_64_k66_defconfig
           make -C common $MAKE_ARGS gki_defconfig
@@ -68,7 +68,7 @@ jobs:
           fi
           ./common/scripts/config --file "$OUT/.config" --set-str MODULE_SIG_KEY "$SIG_KEY"
 
-          make -C common $MAKE_ARGS KCONFIG_EXT_PREFIX="$MOD_DIR" olddefconfig
+          make -C common $MAKE_ARGS olddefconfig
 
           echo "Enabled CONFIG_MTK_* count: $(grep -c '^CONFIG_MTK_' "$OUT/.config" || true)"
           echo "Enabled CONFIG_MEDIATEK_* count: $(grep -c '^CONFIG_MEDIATEK_' "$OUT/.config" || true)"
@@ -82,7 +82,6 @@ jobs:
           set +e
           make -C common $MAKE_ARGS -j$(nproc) -k \
             M="$MOD_DIR" \
-            KCONFIG_EXT_PREFIX="$MOD_DIR" \
             DEVICE_MODULES_REL_DIR="../kernel_device_modules-6.6" \
             DEVICE_MODULES_PATH="$MOD_DIR" \
             DEVCIE_MODULES_INCLUDE="-I$MOD_DIR/include" \
@@ -100,7 +99,7 @@ jobs:
           echo "Built .ko count: $(find "$GITHUB_WORKSPACE/dist/ko" -name '*.ko' | wc -l)"
           exit 0
 
-      - name: Upload Stage 2.1 output & logs
+      - name: Upload Stage 2.2 output & logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
