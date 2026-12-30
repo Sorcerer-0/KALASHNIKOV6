@@ -1,4 +1,4 @@
-name: Build MTK 6.6 modules (stage 2)
+name: Build MTK 6.6 modules (stage 2.1)
 
 on:
   workflow_dispatch:
@@ -51,48 +51,56 @@ jobs:
           clang --version | head -n1
 
           OUT="$GITHUB_WORKSPACE/out"
+          MOD_DIR="$PWD/kernel_device_modules-6.6"
           MAKE_ARGS="ARCH=arm64 LLVM=1 LLVM_IAS=1 O=$OUT"
 
           # Base GKI config + merge MTK mgk_64_k66_defconfig
           make -C common $MAKE_ARGS gki_defconfig
           ARCH=arm64 ./common/scripts/kconfig/merge_config.sh -m -O "$OUT" \
             "$OUT/.config" \
-            kernel_device_modules-6.6/arch/arm64/configs/mgk_64_k66_defconfig
+            "$MOD_DIR/arch/arm64/configs/mgk_64_k66_defconfig"
 
           # Fix CONFIG_MODULE_SIG_KEY path (avoid /certs/mtk_signing_key.pem)
-          if [ -f "$PWD/kernel_device_modules-6.6/certs/mtk_signing_key.pem" ]; then
-            SIG_KEY="$PWD/kernel_device_modules-6.6/certs/mtk_signing_key.pem"
+          if [ -f "$MOD_DIR/certs/mtk_signing_key.pem" ]; then
+            SIG_KEY="$MOD_DIR/certs/mtk_signing_key.pem"
           else
             SIG_KEY="certs/signing_key.pem"
           fi
           ./common/scripts/config --file "$OUT/.config" --set-str MODULE_SIG_KEY "$SIG_KEY"
 
-          make -C common $MAKE_ARGS olddefconfig
+          make -C common $MAKE_ARGS KCONFIG_EXT_PREFIX="$MOD_DIR" olddefconfig
 
-          # Prepare kernel headers/scripts and build Image
-          make -C common $MAKE_ARGS -j$(nproc) Image modules_prepare
+          echo "Enabled CONFIG_MTK_* count: $(grep -c '^CONFIG_MTK_' "$OUT/.config" || true)"
+          echo "Enabled CONFIG_MEDIATEK_* count: $(grep -c '^CONFIG_MEDIATEK_' "$OUT/.config" || true)"
+
+          # Build Image + in-tree modules so Module.symvers is generated for modpost
+          make -C common $MAKE_ARGS -j$(nproc) Image modules
+
+          ls -lh "$OUT/Module.symvers"
 
           # Build MTK device modules (-k keeps going to collect all errors at once)
           set +e
           make -C common $MAKE_ARGS -j$(nproc) -k \
-            M="$PWD/kernel_device_modules-6.6" \
+            M="$MOD_DIR" \
+            KCONFIG_EXT_PREFIX="$MOD_DIR" \
             DEVICE_MODULES_REL_DIR="../kernel_device_modules-6.6" \
-            DEVICE_MODULES_PATH="$PWD/kernel_device_modules-6.6" \
-            DEVCIE_MODULES_INCLUDE="-I$PWD/kernel_device_modules-6.6/include" \
+            DEVICE_MODULES_PATH="$MOD_DIR" \
+            DEVCIE_MODULES_INCLUDE="-I$MOD_DIR/include" \
+            KBUILD_EXTRA_SYMBOLS="$OUT/Module.symvers" \
             modules 2>&1 | tee "$GITHUB_WORKSPACE/dist/mtk_modules_build.log"
           MOD_RC=${PIPESTATUS[0]}
           set -e
 
           cp "$OUT/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/dist/" || true
           cp "$OUT/.config" "$GITHUB_WORKSPACE/dist/.config" || true
-          find "$PWD/kernel_device_modules-6.6" -name "*.ko" -exec cp {} "$GITHUB_WORKSPACE/dist/ko/" \;
+          find "$MOD_DIR" -name "*.ko" -exec cp {} "$GITHUB_WORKSPACE/dist/ko/" \;
           ls -lh "$GITHUB_WORKSPACE/dist/ko/" > "$GITHUB_WORKSPACE/dist/modules_list.txt" || true
 
           echo "Modules build exit code: $MOD_RC"
           echo "Built .ko count: $(find "$GITHUB_WORKSPACE/dist/ko" -name '*.ko' | wc -l)"
           exit 0
 
-      - name: Upload Stage 2 output & logs
+      - name: Upload Stage 2.1 output & logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
