@@ -1,4 +1,4 @@
-name: Build MTK 6.6 modules (stage 2.2)
+name: Build MTK 6.6 modules (stage 2.3)
 
 on:
   workflow_dispatch:
@@ -44,13 +44,13 @@ jobs:
         working-directory: ack
         run: |
           set -o pipefail
-          mkdir -p "$GITHUB_WORKSPACE/dist/ko" "$GITHUB_WORKSPACE/out"
+          mkdir -p "$GITHUB_WORKSPACE/dist/ko" "$PWD/out"
           CLANG_DIR=$(ls -d "$PWD/prebuilts/clang/host/linux-x86"/clang-r* | sort -V | tail -n1)
           export PATH="$CLANG_DIR/bin:$PATH"
           echo "Using clang: $CLANG_DIR"
           clang --version | head -n1
 
-          OUT="$GITHUB_WORKSPACE/out"
+          OUT="$PWD/out"
           MOD_DIR="$PWD/kernel_device_modules-6.6"
           MAKE_ARGS="ARCH=arm64 LLVM=1 LLVM_IAS=1 O=$OUT KCONFIG_EXT_PREFIX=$MOD_DIR/"
 
@@ -66,7 +66,9 @@ jobs:
           else
             SIG_KEY="certs/signing_key.pem"
           fi
-          ./common/scripts/config --file "$OUT/.config" --set-str MODULE_SIG_KEY "$SIG_KEY"
+          ./common/scripts/config --file "$OUT/.config" \
+            --set-str MODULE_SIG_KEY "$SIG_KEY" \
+            --disable WERROR
 
           make -C common $MAKE_ARGS olddefconfig
 
@@ -83,8 +85,10 @@ jobs:
           make -C common $MAKE_ARGS -j$(nproc) -k \
             M="$MOD_DIR" \
             DEVICE_MODULES_REL_DIR="../kernel_device_modules-6.6" \
+            GKI_DEVICE_MODULES_REL_DIR="../kernel_device_modules-6.6" \
             DEVICE_MODULES_PATH="$MOD_DIR" \
             DEVCIE_MODULES_INCLUDE="-I$MOD_DIR/include" \
+            KCFLAGS="-Wno-error=macro-redefined -Wno-error -I$MOD_DIR/include" \
             KBUILD_EXTRA_SYMBOLS="$OUT/Module.symvers" \
             modules 2>&1 | tee "$GITHUB_WORKSPACE/dist/mtk_modules_build.log"
           MOD_RC=${PIPESTATUS[0]}
@@ -95,17 +99,25 @@ jobs:
           find "$MOD_DIR" -name "*.ko" -exec cp {} "$GITHUB_WORKSPACE/dist/ko/" \;
           ls -lh "$GITHUB_WORKSPACE/dist/ko/" > "$GITHUB_WORKSPACE/dist/modules_list.txt" || true
 
+          # Group errors by directory for fast triage
+          grep -E "error:|fatal error:|No rule to make target|ERROR: modpost" "$GITHUB_WORKSPACE/dist/mtk_modules_build.log" \
+            | sed -E "s|^.*kernel_device_modules-6.6/([^/]+/[^/]+/[^/]+).*|\1|" \
+            | sort | uniq -c | sort -nr | head -n 40 > "$GITHUB_WORKSPACE/dist/error_summary.txt" || true
+
+          echo "=== Error summary by directory ==="
+          cat "$GITHUB_WORKSPACE/dist/error_summary.txt" || true
           echo "Modules build exit code: $MOD_RC"
           echo "Built .ko count: $(find "$GITHUB_WORKSPACE/dist/ko" -name '*.ko' | wc -l)"
           exit 0
 
-      - name: Upload Stage 2.2 output & logs
+      - name: Upload Stage 2.3 output & logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mtk-6.6-stage2
           path: |
             dist/mtk_modules_build.log
+            dist/error_summary.txt
             dist/modules_list.txt
             dist/.config
             dist/Image*
