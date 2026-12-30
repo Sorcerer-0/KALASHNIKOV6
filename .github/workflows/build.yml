@@ -1,4 +1,4 @@
-name: Build MTK 6.6 modules (stage 2.6)
+name: Build MTK 6.6 + DTB + Header v2 (stage 3)
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ jobs:
       - name: Install repo and build deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev python3
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev python3 device-tree-compiler
           mkdir -p "$HOME/bin"
           curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
           chmod +x "$HOME/bin/repo"
@@ -40,11 +40,11 @@ jobs:
         working-directory: ack
         run: ln -sfn common kernel-6.6
 
-      - name: Build GKI + MTK device modules (Kbuild)
+      - name: Build GKI + MTK modules + DTBs + Header v2 test boot.img
         working-directory: ack
         run: |
           set -o pipefail
-          mkdir -p "$GITHUB_WORKSPACE/dist/ko" "$PWD/out"
+          mkdir -p "$GITHUB_WORKSPACE/dist/ko" "$GITHUB_WORKSPACE/dist/dtb" "$PWD/out"
           CLANG_DIR=$(ls -d "$PWD/prebuilts/clang/host/linux-x86"/clang-r* | sort -V | tail -n1)
           export PATH="$CLANG_DIR/bin:$PATH"
           echo "Using clang: $CLANG_DIR"
@@ -55,11 +55,11 @@ jobs:
           MOD_REL="../kernel_device_modules-6.6"
           MAKE_ARGS="ARCH=arm64 LLVM=1 LLVM_IAS=1 O=$OUT KCONFIG_EXT_PREFIX=$MOD_DIR/"
 
-          # Strip hardcoded -Werror across Kbuild and sub-Makefiles (fixes mtk_vcodec_util.h MIN/MAX)
+          # Strip hardcoded -Werror across Kbuild and sub-Makefiles
           sed -i 's/-Werror//g' "$MOD_DIR/Kbuild"
           find "$MOD_DIR" -name "Makefile" -exec sed -i 's/-Werror//g' {} +
 
-          # Skip cross_sched (needs host-side vhost.h, not used on x6831 phone)
+          # Skip cross_sched (needs host-side vhost.h)
           sed -i '/cross_sched/d' "$MOD_DIR/drivers/misc/mediatek/Makefile" || true
 
           # Base GKI config + merge MTK mgk_64_k66_defconfig
@@ -68,7 +68,6 @@ jobs:
             "$OUT/.config" \
             "$MOD_DIR/arch/arm64/configs/mgk_64_k66_defconfig"
 
-          # Fix CONFIG_MODULE_SIG_KEY path (avoid /certs/mtk_signing_key.pem)
           if [ -f "$MOD_DIR/certs/mtk_signing_key.pem" ]; then
             SIG_KEY="$MOD_DIR/certs/mtk_signing_key.pem"
           else
@@ -80,15 +79,10 @@ jobs:
 
           make -C common $MAKE_ARGS olddefconfig
 
-          echo "Enabled CONFIG_MTK_* count: $(grep -c '^CONFIG_MTK_' "$OUT/.config" || true)"
-          echo "Enabled CONFIG_MEDIATEK_* count: $(grep -c '^CONFIG_MEDIATEK_' "$OUT/.config" || true)"
+          # Build Image + in-tree modules (generates $OUT/Module.symvers)
+          make -C common $MAKE_ARGS -j$(nproc) Image Image.gz modules
 
-          # Build Image + in-tree modules so Module.symvers is generated for modpost
-          make -C common $MAKE_ARGS -j$(nproc) Image modules
-
-          ls -lh "$OUT/Module.symvers"
-
-          # Build MTK device modules using RELATIVE M= (Kbuild loads $OUT/Module.symvers automatically!)
+          # Build MTK device modules
           set +e
           make -C common $MAKE_ARGS -j$(nproc) -k \
             M="$MOD_REL" \
@@ -101,31 +95,88 @@ jobs:
           MOD_RC=${PIPESTATUS[0]}
           set -e
 
+          # Compile MT6768 / k69v1_64 DTBs using clang preprocessor + dtc
+          DTS_DIR="$MOD_DIR/arch/arm64/boot/dts/mediatek"
+          DTC_LOG="$GITHUB_WORKSPACE/dist/dtb_build.log"
+          : > "$DTC_LOG"
+          for dts_name in mt6768 k69v1_64; do
+            SRC_DTS="$DTS_DIR/${dts_name}.dts"
+            PP_DTS="$PWD/out/${dts_name}.pp.dts"
+            OUT_DTB="$GITHUB_WORKSPACE/dist/dtb/${dts_name}.dtb"
+            if [ -f "$SRC_DTS" ]; then
+              echo "=== Compiling ${dts_name}.dts ===" | tee -a "$DTC_LOG"
+              set +e
+              clang -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+                -I"$DTS_DIR" \
+                -I"$MOD_DIR/arch/arm64/boot/dts" \
+                -I"$MOD_DIR/include" \
+                -I"$PWD/common/arch/arm64/boot/dts" \
+                -I"$PWD/common/include" \
+                "$SRC_DTS" -o "$PP_DTS" 2>> "$DTC_LOG"
+              CPP_RC=$?
+              if [ $CPP_RC -eq 0 ]; then
+                dtc -@ -I dts -O dtb -Wno-unit_address_vs_reg -Wno-avoid_unnecessary_addr_size \
+                  -Wno-alias_paths -Wno-graph_child_address -Wno-simple_bus_reg \
+                  -o "$OUT_DTB" "$PP_DTS" 2>> "$DTC_LOG"
+                DTC_RC=$?
+                echo "${dts_name}.dtb status: $DTC_RC" | tee -a "$DTC_LOG"
+              else
+                echo "${dts_name}.dts preprocess failed: $CPP_RC" | tee -a "$DTC_LOG"
+              fi
+              set -e
+            else
+              echo "Missing $SRC_DTS" | tee -a "$DTC_LOG"
+            fi
+          done
+
+          # Build Header v2 test boot.img using exact CY-X6831-V7520 boot_hdr.bin params
           cp "$OUT/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/dist/" || true
+          cp "$OUT/arch/arm64/boot/Image.gz" "$GITHUB_WORKSPACE/dist/" || true
           cp "$OUT/.config" "$GITHUB_WORKSPACE/dist/.config" || true
           find "$MOD_DIR" -name "*.ko" -exec cp {} "$GITHUB_WORKSPACE/dist/ko/" \;
           ls -lh "$GITHUB_WORKSPACE/dist/ko/" > "$GITHUB_WORKSPACE/dist/modules_list.txt" || true
 
-          # Group errors by directory for fast triage
-          grep -E "error:|fatal error:|No rule to make target|ERROR: modpost" "$GITHUB_WORKSPACE/dist/mtk_modules_build.log" \
-            | sed -E "s|^.*kernel_device_modules-6.6/([^/]+/[^/]+/[^/]+).*|\1|" \
-            | sort | uniq -c | sort -nr | head -n 40 > "$GITHUB_WORKSPACE/dist/error_summary.txt" || true
+          if [ -f "$GITHUB_WORKSPACE/dist/dtb/mt6768.dtb" ]; then
+            echo "=== Packing Header v2 verification boot image (NO ramdisk - do NOT flash) ==="
+            curl -fsSL https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py?format=TEXT \
+              | base64 -d > "$PWD/out/mkbootimg.py"
+            touch "$PWD/out/empty_ramdisk"
+            python3 "$PWD/out/mkbootimg.py" \
+              --header_version 2 \
+              --kernel "$GITHUB_WORKSPACE/dist/Image.gz" \
+              --ramdisk "$PWD/out/empty_ramdisk" \
+              --dtb "$GITHUB_WORKSPACE/dist/dtb/mt6768.dtb" \
+              --pagesize 2048 \
+              --base 0x40000000 \
+              --kernel_offset 0x00080000 \
+              --ramdisk_offset 0x07c80000 \
+              --tags_offset 0x0bc80000 \
+              --dtb_offset 0x0bc80000 \
+              --board "CY-X6831-V7520" \
+              --os_version 12.0.0 \
+              --os_patch_level 2024-06 \
+              --cmdline "bootopt=64S3,32N2,64N2 buildvariant=user" \
+              -o "$GITHUB_WORKSPACE/dist/boot-v2-test-noramdisk.img"
+            ls -lh "$GITHUB_WORKSPACE/dist/boot-v2-test-noramdisk.img"
+          fi
 
-          echo "=== Error summary by directory ==="
-          cat "$GITHUB_WORKSPACE/dist/error_summary.txt" || true
+          echo "=== DTB outputs ==="
+          ls -lh "$GITHUB_WORKSPACE/dist/dtb/" || true
           echo "Modules build exit code: $MOD_RC"
           echo "Built .ko count: $(find "$GITHUB_WORKSPACE/dist/ko" -name '*.ko' | wc -l)"
           exit 0
 
-      - name: Upload Stage 2.6 output & logs
+      - name: Upload Stage 3 output & logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mtk-6.6-stage2
+          name: mtk-6.6-stage3
           path: |
             dist/mtk_modules_build.log
-            dist/error_summary.txt
+            dist/dtb_build.log
             dist/modules_list.txt
             dist/.config
             dist/Image*
+            dist/dtb/*.dtb
+            dist/boot-v2-test-noramdisk.img
             dist/ko/*.ko
