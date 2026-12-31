@@ -33,7 +33,7 @@ jobs:
           set -e
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang cpio device-tree-compiler llvm python3 xz-utils
+            clang cpio device-tree-compiler kmod llvm python3 xz-utils
 
       - name: Restore dt-bindings cache
         id: dtb_cache
@@ -58,12 +58,6 @@ jobs:
           run-id: ${{ inputs.artifact_run_id }}
           github-token: ${{ github.token }}
           path: prev_artifact
-
-      - name: Inspect prev_artifact contents (.ko discovery)
-        run: |
-          KO_COUNT=$(find prev_artifact -name '*.ko' | wc -l)
-          echo "Total .ko files found in prev_artifact: $KO_COUNT"
-          find prev_artifact -maxdepth 3 -name 'Image*' -o -name '*.img'
 
       - name: Patch missing DTBO symbols (50/50) & compile DTB cleanly
         run: |
@@ -125,73 +119,18 @@ jobs:
             -o "$OUT/x6831-mt6768.dtb" \
             "$OUT/x6831-mt6768.pp.dts"
 
-          echo "=== Verified /chosen bootargs ==="
-          dtc -I dtb -O dts "$OUT/x6831-mt6768.dtb" 2>/dev/null | grep -A 3 "chosen {"
-
-          echo "=== Audit ALL 50 stock dtbo_0.dts __fixups__ symbols ==="
-          dtc -I dtb -O dts "$OUT/x6831-mt6768.dtb" 2>/dev/null > "$OUT/check.dts"
-          python3 - << 'PYEOF'
-          import re
-          txt = open("out/dts/check.dts", "r", errors="ignore").read()
-          m = re.search(r'__symbols__\s*\{(.*?)\n\t\};', txt, re.S)
-          syms = set(re.findall(r'^\s*([a-zA-Z0-9_]+)\s*=', m.group(1), re.M)) if m else set()
-          required = [
-              "accdet", "afe", "auxadc", "camera_af_hw_node", "chosen", "consys",
-              "dsi_te", "gpio", "gpio_usage_mapping",
-              "i2c0", "i2c1", "i2c2", "i2c3", "i2c4", "i2c5", "i2c6", "i2c7", "i2c8",
-              "irq_nfc", "irtx_pwm", "kd_camera_hw1", "keypad", "main_pmic",
-              "md1_sim1_hot_plug_eint", "md1_sim2_hot_plug_eint", "md_auxadc",
-              "mrdump_ext_rst", "msdc1_ins",
-              "mt_pmic_vcama1_ldo_reg", "mt_pmic_vcama2_ldo_reg", "mt_pmic_vcamd_ldo_reg",
-              "mt_pmic_vcamio_ldo_reg", "mt_pmic_vio18_ldo_reg", "mt_pmic_vio28_ldo_reg",
-              "mt_pmic_vldo28_ldo_reg", "mt_pmic_vsim1_ldo_reg", "mt_pmic_vsim2_ldo_reg",
-              "mtkfb", "ocp81375", "odm", "pio", "pmic_clock_buffer_ctrl",
-              "reserved_memory", "smart_pa", "spi0", "spi2", "spi5",
-              "subpmic_pmu_eint", "tcpc_pd", "touch",
-          ]
-          present = [s for s in required if s in syms]
-          missing = [s for s in required if s not in syms]
-          print(f"PRESENT ({len(present)}/{len(required)}): {', '.join(present)}")
-          print(f"MISSING ({len(missing)}/{len(required)}): {', '.join(missing)}")
-          PYEOF
           ls -lh "$OUT/x6831-mt6768.dtb"
 
-      - name: Strip essential .ko modules, wrap DT table, inject into ramdisk, and pack Header v2
+      - name: Auto-resolve storage/boot/recovery .ko + deps, generate modules.dep, pack Header v2
         env:
-          BUILD_NUM: ${{ github.run_number }}
+          VER: v6.6.${{ github.run_number }}
         run: |
           set -e
           mkdir -p pkg/images staged_ko
-          cp out/dts/x6831-mt6768.dtb "pkg/images/x6831-mt6768-b${BUILD_NUM}.dtb"
-
-          ESSENTIAL_KO=(
-            "mtk_charger_algorithm_class.ko"
-            "mtk_charger_framework.ko"
-            "mtk_battery_manager.ko"
-            "mtk_battery_oc_throttling.ko"
-            "mt6358_battery.ko"
-            "tcpc_rt1711h.ko"
-            "rt9471.ko"
-            "rt9759.ko"
-            "ilitek_i2c.ko"
-            "mt6358-accdet.ko"
-          )
-
-          : > staged_ko/modules.load
-          for ko in "${ESSENTIAL_KO[@]}"; do
-            SRC=$(find prev_artifact -name "$ko" | head -n 1 || true)
-            if [ -n "$SRC" ]; then
-              cp "$SRC" "staged_ko/$ko"
-              llvm-strip --strip-debug "staged_ko/$ko" || true
-              echo "$ko" >> staged_ko/modules.load
-              echo "STAGED $(du -h "staged_ko/$ko" | cut -f1)  $ko"
-            else
-              echo "WARN: $ko not found in prev_artifact, skipping"
-            fi
-          done
+          cp out/dts/x6831-mt6768.dtb "pkg/images/x6831-mt6768-${VER}.dtb"
 
           python3 - << 'PYEOF'
-          import gzip, os, shutil, struct, subprocess, tempfile
+          import gzip, os, re, shutil, struct, subprocess, tempfile
 
           MAX_BOOT_SIZE = 33554432  # 32.00 MiB
           PAGESIZE = 2048
@@ -205,7 +144,142 @@ jobs:
           HEADER_SIZE = 1660
           BOARD = b""
           CMDLINE = b"bootopt=64S3,32N2,64N2"
-          BUILD_NUM = os.environ.get("BUILD_NUM", "0")
+          VER = os.environ.get("VER", "v6.6.0")
+
+          # 1. Index all .ko files inside prev_artifact
+          ko_map = {}
+          for dp, _, fns in os.walk("prev_artifact"):
+              for fn in fns:
+                  if fn.endswith(".ko"):
+                      mod_name = fn[:-3].replace("-", "_")
+                      ko_map[mod_name] = os.path.join(dp, fn)
+          print(f"Indexed {len(ko_map)} .ko modules from prev_artifact")
+
+          # Show storage/clock/pinctrl/pmic candidates for debugging
+          for kw in ["msdc", "mtk_sd", "mmc", "cqhci", "mt6768", "pinctrl", "pwrap", "mt6358", "regulator", "musb", "usb"]:
+              matches = sorted([k for k in ko_map if kw in k])
+              if matches:
+                  print(f"  MATCH [{kw}] ({len(matches)}): {', '.join(matches[:20])}")
+
+          def get_depends(path):
+              try:
+                  out = subprocess.check_output(["modinfo", "-F", "depends", path], text=True, stderr=subprocess.DEVNULL).strip()
+                  return [d.strip().replace("-", "_") for d in out.split(",") if d.strip()]
+              except Exception:
+                  return []
+
+          def get_aliases(path):
+              try:
+                  out = subprocess.check_output(["modinfo", "-F", "alias", path], text=True, stderr=subprocess.DEVNULL).strip()
+                  return [a.strip() for a in out.splitlines() if a.strip()]
+              except Exception:
+                  return []
+
+          # 2. Seed list: core boot + storage (eMMC/MSDC) + clocks + pinctrl + PMIC + charger + touch
+          seed_patterns = [
+              # Clock / power / pinctrl / pmic-wrap / regulator (required before eMMC!)
+              r"^clk_common$",
+              r"^clk_mt6768",
+              r"^clk_bringup$",
+              r"^mtk_scpsys",
+              r"^mtk_pm_domain",
+              r"^pinctrl_mt6768",
+              r"^pinctrl_mtk_v2$",
+              r"^mtk_pmic_wrap$",
+              r"^mt6358",
+              r"^mt635x",
+              r"^mtk_wdt$",
+              r"^nvmem_mt635",
+              r"^mtk_devinfo$",
+              # eMMC / MSDC storage!
+              r"^mtk_sd$",
+              r"^cqhci$",
+              r"^mmc_",
+              r"^msdc",
+              r"^mtk_mmc",
+              r"^mtk_boot",
+              r"^bootprof$",
+              r"^aee_",
+              r"^log_store$",
+              # I2C / USB / Charger / Battery / Touch
+              r"^i2c_mt65xx$",
+              r"^mtk_charger_algorithm_class$",
+              r"^mtk_charger_framework$",
+              r"^mtk_battery_manager$",
+              r"^mtk_battery_oc_throttling$",
+              r"^tcpc_rt1711h$",
+              r"^rt9471$",
+              r"^rt9759$",
+              r"^ilitek_i2c$",
+          ]
+
+          seeds = []
+          for pat in seed_patterns:
+              for k in sorted(ko_map):
+                  if re.search(pat, k) and k not in seeds:
+                      seeds.append(k)
+
+          # 3. Recursive topological resolve of depends=
+          order = []
+          visited = set()
+          visiting = set()
+          deps_map = {}
+
+          def resolve(mod):
+              if mod in visited or mod not in ko_map:
+                  return
+              if mod in visiting:
+                  return
+              visiting.add(mod)
+              deps = get_depends(ko_map[mod])
+              deps_map[mod] = [d for d in deps if d in ko_map]
+              for d in deps_map[mod]:
+                  resolve(d)
+              visiting.remove(mod)
+              visited.add(mod)
+              order.append(mod)
+
+          for s in seeds:
+              resolve(s)
+
+          print(f"Resolved {len(order)} modules (seeds + recursive depends)")
+
+          # 4. Copy + strip debug symbols into staged_ko and generate modules.dep / modules.alias / modules.load
+          staged_dir = "staged_ko"
+          total_bytes = 0
+          kept = []
+          for m in order:
+              src = ko_map[m]
+              fn = os.path.basename(src)
+              dst = os.path.join(staged_dir, fn)
+              shutil.copy2(src, dst)
+              subprocess.run(["llvm-strip", "--strip-debug", dst], check=False)
+              sz = os.path.getsize(dst)
+              total_bytes += sz
+              kept.append((m, fn, dst, sz))
+          print(f"Total stripped .ko size: {total_bytes / 1048576:.2f} MiB ({len(kept)} files)")
+
+          fn_by_mod = {m: fn for m, fn, _, _ in kept}
+          with open(os.path.join(staged_dir, "modules.load"), "w") as f:
+              for m, fn, _, _ in kept:
+                  f.write(f"{fn}\n")
+
+          with open(os.path.join(staged_dir, "modules.dep"), "w") as f:
+              for m, fn, _, _ in kept:
+                  dfiles = [f"/lib/modules/{fn_by_mod[d]}" for d in deps_map.get(m, []) if d in fn_by_mod]
+                  f.write(f"/lib/modules/{fn}: {' '.join(dfiles)}\n")
+
+          with open(os.path.join(staged_dir, "modules.alias"), "w") as f:
+              for m, fn, dst, _ in kept:
+                  for a in get_aliases(dst):
+                      f.write(f"alias {a} {m}\n")
+
+          with open(os.path.join(staged_dir, "modules.softdep"), "w") as f:
+              pass
+
+          print("=== First 40 modules in modules.load ===")
+          for m, fn, _, sz in kept[:40]:
+              print(f"  {fn} ({sz//1024}K)")
 
           def pad(b, page=PAGESIZE):
               rem = len(b) % page
@@ -249,15 +323,12 @@ jobs:
                   os.makedirs(mod_dst, exist_ok=True)
                   load_lines = []
                   for fn in sorted(os.listdir(staged_dir)):
-                      if fn.endswith(".ko"):
-                          shutil.copy2(os.path.join(staged_dir, fn), os.path.join(mod_dst, fn))
-                      elif fn == "modules.load":
-                          shutil.copy2(os.path.join(staged_dir, fn), os.path.join(mod_dst, fn))
-                          load_lines = [l.strip() for l in open(os.path.join(staged_dir, fn)) if l.strip()]
+                      shutil.copy2(os.path.join(staged_dir, fn), os.path.join(mod_dst, fn))
+                  load_lines = [l.strip() for l in open(os.path.join(staged_dir, "modules.load")) if l.strip()]
 
                   rc_path = os.path.join(tmp, "init.kalashnikov_modules.rc")
                   with open(rc_path, "w") as f:
-                      f.write("on init\n")
+                      f.write("on early-init\n")
                       for ko in load_lines:
                           f.write(f"    insmod /lib/modules/{ko}\n")
 
@@ -282,7 +353,7 @@ jobs:
                       ["xz", "--check=crc32", "-6", "-T0", "-c"],
                       input=new_cpio,
                   )
-                  print(f"Ramdisk injected ({len(load_lines)} ko) & XZ-packed: {len(rd)} -> {len(xz_rd)} bytes")
+                  print(f"Ramdisk injected ({len(load_lines)} ko + modules.dep/alias) & XZ-packed: {len(rd)} -> {len(xz_rd)} bytes")
                   return xz_rd
 
           def pack_v2(kernel_bytes, ramdisk_bytes, dtb_bytes, out_path):
@@ -310,16 +381,15 @@ jobs:
               assert len(img) <= MAX_BOOT_SIZE, f"{out_path} too large: {len(img)} > {MAX_BOOT_SIZE}"
               with open(out_path, "wb") as f:
                   f.write(img)
-              print(f"Packed {os.path.basename(out_path)}: tags=0x{TAGS_ADDR:x} dtb=0x{DTB_ADDR:x} cmdline={CMDLINE!r} dtb_magic=0x{struct.unpack('>I', dtb_bytes[:4])[0]:08x} total={len(img)} bytes ({len(img)/1048576:.2f} MiB)")
+              print(f"Packed {os.path.basename(out_path)}: tags=0x{TAGS_ADDR:x} dtb=0x{DTB_ADDR:x} cmdline={CMDLINE!r} total={len(img)} bytes ({len(img)/1048576:.2f} MiB)")
 
           kernel = find_kernel_bytes("prev_artifact")
           fdt = open("out/dts/x6831-mt6768.dtb", "rb").read()
           dtb_table = wrap_dt_table(fdt)
-          print(f"Wrapped FDT ({len(fdt)} bytes) -> DT Table ({len(dtb_table)} bytes)")
 
           bases = [
-              ("boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-b{BUILD_NUM}.img"),
-              ("twrp_base.img.gz", f"pkg/images/boot-kalashnikov-twrp-b{BUILD_NUM}.img"),
+              ("boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-{VER}.img"),
+              ("twrp_base.img.gz", f"pkg/images/boot-kalashnikov-twrp-{VER}.img"),
           ]
           for base_name, out_path in bases:
               matches = [
@@ -336,20 +406,21 @@ jobs:
 
       - name: Generate Release Notes & CHANGELOG
         env:
-          BUILD_NUM: ${{ github.run_number }}
+          VER: v6.6.${{ github.run_number }}
           SRC_RUN_ID: ${{ inputs.artifact_run_id }}
         run: |
           cat > pkg/RELEASE_NOTES.md << EOF
-          # Kalashnikov 6.6 Pre-Boot Stage 6 (b${BUILD_NUM})
+          # Kalashnikov 6.6 Pre-Boot (${VER})
 
-          ## Verified Progress from R6.7 (b7)
-          - **\`ufdt_apply_overlay()\` PASSED:** Zero missing symbol errors in \`R6.7\` \`expdb.img\`.
-          - **\`CMDLINE overflow\` ELIMINATED:** LK jumped cleanly to \`0x40080000\` with \`x2=0x4bc80000\`.
-          - **New Error Caught in GZ/EL2:** \`boot linux-32 via EL2, mode=0x1d3\` caused \`HSR_EC_INSTR_ABORT_CURR_EL\` (\`PC: 0x200\`) because empty \`CMDLINE\` removed \`bootopt=64S3,32N2,64N2\`.
+          ## Milestone Reached in Rb8 (b8)
+          - **FIRST LINUX 6.6.165 BOOT!** \`boot linux-64 via EL2\` succeeded cleanly!
+          - **Android \`init first stage started!\`** and ran for **13.92s** before rebooting.
+          - **Exact Blocker Found:** \`partition(s) not found after polling timeout: boot_a, md_udc, super, tranfs, vbmeta_a, vbmeta_system_a, vbmeta_vendor_a\` and \`LoadWithAliases was unable to load mtk_charger_algorithm_class\`.
 
-          ## Fix in b${BUILD_NUM}
-          - Restored minimal \`CMDLINE = b"bootopt=64S3,32N2,64N2"\` (22 bytes) so LK/GZ boots the kernel in **64-bit ARM64 (`linux-64`)** mode.
-          - Keeps **50/50** stock \`dtbo_0.dts\` symbols and **10/10 essential \`.ko\`** from Stage 4 (\`${SRC_RUN_ID}\`).
+          ## Fixes in ${VER}
+          - Switched release/image naming from \`b<num>\` to **version number** (\`${VER}\`).
+          - Auto-resolved **eMMC/MSDC + clk + pinctrl + pwrap + mt6358 + regulator + charger + touch** \`.ko\` modules and all recursive \`depends=\` dependencies from Stage 4 (\`${SRC_RUN_ID}\`).
+          - Generated \`modules.dep\`, \`modules.alias\`, \`modules.softdep\`, and topological \`modules.load\` inside \`/lib/modules/\` for first-stage \`init\`.
 
           ## Safety Notes
           - Back up working \`boot_a.img\` before flashing.
@@ -360,14 +431,14 @@ jobs:
       - name: Upload Stage 6 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: kalashnikov-6.6-stage6-b${{ github.run_number }}
+          name: kalashnikov-${{ github.run_number }}
           path: pkg/
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: kalashnikov-pre-boot-stage6-b${{ github.run_number }}
-          name: Kalashnikov 6.6 Pre-Boot Stage 6 (b${{ github.run_number }})
+          tag_name: kalashnikov-v6.6.${{ github.run_number }}
+          name: Kalashnikov v6.6.${{ github.run_number }}
           body_path: pkg/RELEASE_NOTES.md
           prerelease: true
           files: |
