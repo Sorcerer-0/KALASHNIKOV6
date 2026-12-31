@@ -1,0 +1,165 @@
+name: Kalashnikov-USB-Pack-v69
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  pack-usb-v69:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Compute next monotonic version (regular release, no prerelease)
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TS="12"
+          LAST_V=$(gh release list --repo "${REPO}" --limit 200 --json tagName --jq '.[].tagName' \
+            | grep -oE 'v[0-9]+' | sed 's/^v//' | sort -n | tail -n 1 || true)
+          if [ -z "${LAST_V}" ]; then
+            NEXT_V=1
+          else
+            NEXT_V=$((LAST_V + 1))
+          fi
+          TAG="kalashnikov-ts${TS}-v${NEXT_V}"
+          TITLE="Kalashnikov KV 6.6 Pre-Boot TS ${TS} (v${NEXT_V})"
+          IMG_NAME="boot-kalashnikov-ofox-ts${TS}-v${NEXT_V}.img"
+          echo "ts=${TS}" >> "$GITHUB_OUTPUT"
+          echo "ver=${NEXT_V}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+          echo "img_name=${IMG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Computed: ${TITLE} (tag: ${TAG})"
+
+      - name: Install boot image tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cpio gzip lz4 xz-utils python3 curl unzip kmod file
+          git clone --depth=1 https://android.googlesource.com/platform/system/tools/mkbootimg /tmp/mkbootimg
+
+      - name: Download v64 base image and v68-stage7 artifact (matching -4k phy-generic.ko)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/v64 work/v68 work/unpack work/ramdisk work/out
+          gh release download kalashnikov-ts12-v64 --repo "${REPO}" --dir work/v64
+          gh run download 53013573429 --repo "${REPO}" -n kalashnikov-kv66-ts12-v68-stage7 --dir work/v68
+          ls -lh work/v64
+          ls -lh work/v68/ko/phy-generic.ko
+
+      - name: Unpack v64 ofox, verify vermagic match, inject phy-generic.ko, and repack
+        env:
+          IMG_NAME: ${{ steps.ver.outputs.img_name }}
+        run: |
+          set -euo pipefail
+          BASE_IMG=$(find work/v64 -name "*ofox*.img" | head -n 1)
+          echo "Unpacking base image: ${BASE_IMG}"
+          python3 /tmp/mkbootimg/unpack_bootimg.py \
+            --boot_img "${BASE_IMG}" \
+            --out work/unpack \
+            --format=mkbootimg > work/unpack/mkbootimg.args
+
+          RD="work/unpack/ramdisk"
+          FILE_TYPE=$(file -b "${RD}")
+          echo "Ramdisk type: ${FILE_TYPE}"
+          pushd work/ramdisk >/dev/null
+          if echo "${FILE_TYPE}" | grep -qi "gzip"; then
+            RD_COMP="gzip"
+            gzip -dc "../unpack/ramdisk" | cpio -idm --quiet
+          elif echo "${FILE_TYPE}" | grep -qi "LZ4"; then
+            RD_COMP="lz4"
+            lz4 -dc "../unpack/ramdisk" | cpio -idm --quiet
+          elif echo "${FILE_TYPE}" | grep -qi "XZ"; then
+            RD_COMP="xz"
+            xz -dc "../unpack/ramdisk" | cpio -idm --quiet
+          else
+            RD_COMP="none"
+            cpio -idm --quiet < "../unpack/ramdisk"
+          fi
+          popd >/dev/null
+
+          mkdir -p work/ramdisk/lib/modules
+          cp -f work/v68/ko/phy-generic.ko work/ramdisk/lib/modules/phy-generic.ko
+          chmod 0644 work/ramdisk/lib/modules/phy-generic.ko
+
+          VM_PHY=$(modinfo -F vermagic work/ramdisk/lib/modules/phy-generic.ko)
+          VM_MUSB=$(modinfo -F vermagic work/ramdisk/lib/modules/musb_hdrc.ko)
+          echo "phy-generic.ko vermagic: ${VM_PHY}"
+          echo "musb_hdrc.ko   vermagic: ${VM_MUSB}"
+          if [ "${VM_PHY}" != "${VM_MUSB}" ]; then
+            echo "ERROR: vermagic mismatch!"
+            exit 1
+          fi
+          echo "OK: vermagic matches identically!"
+
+          RC_FILE=$(find work/ramdisk -name "init.kalashnikov_modules.rc" | head -n 1 || true)
+          if [ -z "${RC_FILE}" ]; then
+            RC_FILE="work/ramdisk/init.kalashnikov_modules.rc"
+          fi
+          echo "Updating ${RC_FILE}"
+          cat > "${RC_FILE}" << 'EOF'
+          on boot
+              insmod /lib/modules/phy-generic.ko
+              insmod /lib/modules/musb_hdrc.ko
+              insmod /lib/modules/musb_main.ko
+          EOF
+          cat "${RC_FILE}"
+
+          pushd work/ramdisk >/dev/null
+          case "${RD_COMP}" in
+            gzip) find . | cpio -H newc -o --quiet | gzip -9 > ../unpack/ramdisk.new ;;
+            lz4)  find . | cpio -H newc -o --quiet | lz4 -l -12 --favor-decSpeed > ../unpack/ramdisk.new ;;
+            xz)   find . | cpio -H newc -o --quiet | xz --check=crc32 -9 > ../unpack/ramdisk.new ;;
+            none) find . | cpio -H newc -o --quiet > ../unpack/ramdisk.new ;;
+          esac
+          popd >/dev/null
+          mv -f work/unpack/ramdisk.new work/unpack/ramdisk
+
+          OUT_IMG="work/out/${IMG_NAME}"
+          python3 - "${OUT_IMG}" << 'PYEOF'
+          import shlex, subprocess, sys
+          out_img = sys.argv[1]
+          with open("work/unpack/mkbootimg.args") as f:
+              args = shlex.split(f.read())
+          cmd = ["python3", "/tmp/mkbootimg/mkbootimg.py"] + args + ["-o", out_img]
+          subprocess.check_call(cmd)
+          PYEOF
+
+          SIZE=$(stat -c%s "${OUT_IMG}")
+          echo "Repacked image: ${OUT_IMG} (${SIZE} bytes)"
+          if [ "${SIZE}" -gt 33554432 ]; then
+            echo "ERROR: Boot image exceeds 32 MiB (33554432 bytes) limit!"
+            exit 1
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kalashnikov-kv66-ts${{ steps.ver.outputs.ts }}-v${{ steps.ver.outputs.ver }}
+          path: work/out/*.img
+
+      - name: Publish GitHub Release (regular release, no prerelease)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.title }}
+          prerelease: false
+          make_latest: "true"
+          body: |
+            - Base: `boot-kalashnikov-ofox-ts12-v64.img`
+            - Added `phy-generic.ko` from green Stage 7 run `53013573429` (`kalashnikov-kv66-ts12-v68-stage7`, `767 .ko`, `Modules build exit code: 0`).
+            - Verified matching `vermagic`: `6.6.165-4k-g1092b628660d SMP preempt mod_unload modversions aarch64`.
+            - Load order on `on boot` via `init.kalashnikov_modules.rc`: `phy-generic.ko` -> `musb_hdrc.ko` -> `musb_main.ko`.
+            - Reminder: backup `boot_a.img`, flash ONLY `boot_a`, unplug charger on first test boot, never touch `preloader`/`lk`/`nvram`.
+          files: work/out/*.img
