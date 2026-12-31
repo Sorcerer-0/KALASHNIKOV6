@@ -154,7 +154,11 @@ jobs:
               # Duplicate symbol bringup stubs
               "mtk_scpsys_bringup",
               "scpsys_dummy",
-              # Non-MT6768 / FF-A / UFS / heavy debug/display modules that caused v11 reboot at ffa_v11
+              # Missing symbol in v12: Unknown symbol gpio_dump_regs_range (err -2)
+              "i2c_mt65xx",
+              # Noisy vmalloc warning / ioremap_wc failed (not needed for eMMC)
+              "log_store",
+              # Non-MT6768 / FF-A / UFS / heavy debug/display modules
               "ffa_v11",
               "mcDrvModule_ffa",
               "ufs_mediatek_dbg",
@@ -224,15 +228,12 @@ jobs:
               r"^nvmem_mt635x_efuse$",
               r"^mtk_wdt$",
               r"^bootprof$",
-              r"^log_store$",
               r"^mrdump$",
               # eMMC / MSDC host controller
               r"^cqhci$",
               r"^mtk_sd$",
               r"^mmc_core$",
               r"^mmc_block$",
-              # Core I2C bus
-              r"^i2c_mt65xx$",
           ]
 
           seeds = []
@@ -472,16 +473,13 @@ jobs:
           cat > pkg/RELEASE_NOTES.md << EOF
           # Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (${VER})
 
-          ## R11 (v11) Hardware Bringup Verified
-          - \`mt-pmic-pwrap 1000d000.pwrap: [PWRAP] Write Test pass\` -> \`pwrap probe success!\`
-          - \`mtk-wdt 10007000.toprgu: Watchdog enabled (timeout=31 sec, nowayout=0)\`
-          - \`mrdump_cblock_init: done.\`
-          - Exact blocker found: \`un-recorded module: ffa_v11\` pulled in transitively by \`mtk-mmc-dbg\` / \`mtk-mmc\` (along with UFS/ISE/DRM/MML modules).
+          ## R12 (v12) Verified Progress
+          - **13+ core MT6768 modules loaded cleanly together:** \`aee_aed\`, \`clk_common\`, \`clk_bringup\`, \`mtk_scpsys\`, \`mtk_scpsys_mt6768\`, \`mtk_pm_domain_disable_unused\`, \`pinctrl_mtk_v2\`, \`mtk_pmic_wrap\`, \`mt635x_auxadc\`, \`nvmem_mt635x_efuse\`, \`mtk_wdt\`, \`bootprof\`, \`mrdump\`.
+          - **Exact blocker found at the last module:** \`i2c_mt65xx: Unknown symbol gpio_dump_regs_range (err -2)\`.
 
           ## Fixes in TS ${TS_NUM} (${VER})
-          - Excluded \`ffa_v11\`, \`mcDrvModule_ffa\`, \`ufs_mediatek_*\`, \`ise_*\`, \`rpmb*\`, \`mtk_mmc_dbg\`, \`mtk_mmc\`, \`mtk_mmc_wp\`, \`device_apc_mt6765\`, \`mediatek_drm\`, and \`mtk_mml\`.
-          - Added \`mtk_scpsys_mt6768\` to the minimal boot/power/clk/pinctrl/PMIC + \`cqhci\`/\`mtk_sd\` eMMC stack.
-          - Kept relative \`modules.dep\`, duplicate-symbol check, 50/50 DTBO symbols, and \`bootopt=64S3,32N2,64N2\`.
+          - Excluded \`i2c_mt65xx\` (not required for eMMC/MSDC mount) so \`first_stage_init\` proceeds past module loading into \`BlockDevInitializer\`.
+          - Excluded \`log_store\` to eliminate the noisy \`vmalloc\` / \`ioremap_wc failed\` warning.
 
           ## Safety Notes
           - Keep a backup of your working \`boot_a.img\` before flashing.
