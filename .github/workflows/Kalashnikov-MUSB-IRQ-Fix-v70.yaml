@@ -1,0 +1,261 @@
+name: Kalashnikov-MUSB-IRQ-Fix-v70
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  fix-musb-irq:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compute monotonic version (regular release, no prerelease)
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TS="12"
+          LAST_V=$(gh release list --repo "${REPO}" --limit 200 --json tagName --jq '.[].tagName' \
+            | grep -oE 'v[0-9]+' | sed 's/^v//' | sort -n | tail -n 1 || true)
+          NEXT_V=$(( ${LAST_V:-0} + 1 ))
+          TAG="kalashnikov-ts${TS}-v${NEXT_V}"
+          TITLE="Kalashnikov KV 6.6 Pre-Boot TS ${TS} (v${NEXT_V})"
+          IMG_NAME="boot-kalashnikov-ofox-ts${TS}-v${NEXT_V}.img"
+          echo "ts=${TS}" >> "$GITHUB_OUTPUT"
+          echo "ver=${NEXT_V}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+          echo "img_name=${IMG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Computed: ${TITLE} (tag: ${TAG})"
+
+      - name: Checkout MTK device modules
+        uses: actions/checkout@v4
+        with:
+          path: ack/kernel_device_modules-6.6
+
+      - name: Patch mt_usb_interrupt in musb_core.c to prevent IRQ 194 disable
+        working-directory: ack/kernel_device_modules-6.6
+        run: |
+          python3 - << 'PYEOF'
+          path = "drivers/misc/mediatek/usb/usb20/musb_core.c"
+          with open(path, "r") as f:
+              src = f.read()
+
+          old = """\tif (usb_l1_ints & DMA_INT_STATUS) {
+          \t\ttmp_status = dma_controller_irq(irq, musb->dma_controller);
+          \t\tif (tmp_status != IRQ_NONE)
+          \t\t\tstatus = tmp_status;
+          \t}
+
+          \treturn status;"""
+
+          new = """\tif (usb_l1_ints & DMA_INT_STATUS) {
+          \t\ttmp_status = dma_controller_irq(irq, musb->dma_controller);
+          \t\tif (tmp_status != IRQ_NONE)
+          \t\t\tstatus = tmp_status;
+          \t}
+
+          \tif (status == IRQ_NONE) {
+          \t\tstatic int none_cnt;
+          \t\tu32 raw_l1 = musb_readl(musb->mregs, USB_L1INTS);
+          \t\tu32 mask_l1 = musb_readl(mtk_musb->mregs, USB_L1INTM);
+          \t\tu8 devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
+          \t\tu8 intrusb = musb_readb(musb->mregs, MUSB_INTRUSB);
+          \t\tu8 intrusbe = musb_readb(musb->mregs, MUSB_INTRUSBE);
+          \t\tif (none_cnt < 10) {
+          \t\t\tDBG(0, "IRQ_NONE[%d] raw_l1=0x%x mask=0x%x intrusb=0x%x intrusbe=0x%x devctl=0x%x\\n",
+          \t\t\t    none_cnt, raw_l1, mask_l1, intrusb, intrusbe, devctl);
+          \t\t\tnone_cnt++;
+          \t\t}
+          \t\t/* Keep IRQ alive when raw L1 or common USB interrupt fired */
+          \t\tif (raw_l1 || intrusb) {
+          \t\t\tspin_lock_irqsave(&musb->lock, flags);
+          \t\t\ttmp_status = generic_interrupt(irq, musb);
+          \t\t\tspin_unlock_irqrestore(&musb->lock, flags);
+          \t\t\tstatus = IRQ_HANDLED;
+          \t\t}
+          \t}
+
+          \treturn status;"""
+
+          assert old in src, "Expected mt_usb_interrupt tail block not found!"
+          src = src.replace(old, new, 1)
+          with open(path, "w") as f:
+              f.write(src)
+          print("Patched mt_usb_interrupt() successfully.")
+          PYEOF
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install repo and build deps
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison build-essential ccache cpio curl flex git \
+            kmod libelf-dev libncurses-dev libssl-dev lz4 python3 rsync unzip xz-utils file
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod a+x /usr/local/bin/repo
+          git clone --depth=1 https://android.googlesource.com/platform/system/tools/mkbootimg /tmp/mkbootimg
+
+      - name: Sync AOSP android15-6.6
+        working-directory: ack
+        run: |
+          set -euo pipefail
+          git config --global user.name "kalashnikov-bot"
+          git config --global user.email "bot@kalashnikov.local"
+          repo init -u https://android.googlesource.com/kernel/manifest -b common-android15-6.6 --depth=1
+          repo sync -c --no-tags --no-clone-bundle -j$(nproc) --fail-fast
+          ln -sfn common kernel-6.6
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-kalashnikov-6.6-${{ github.sha }}
+          restore-keys: |
+            ccache-kalashnikov-6.6-
+
+      - name: Build patched musb_hdrc.ko (exact -4k vermagic)
+        working-directory: ack
+        run: |
+          set -euo pipefail
+          CLANG_DIR=$(ls -d "$PWD/prebuilts/clang/host/linux-x86"/clang-r* | sort -V | tail -n1)
+          export PATH="$CLANG_DIR/bin:$PATH"
+          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_COMPRESS=1
+
+          OUT="$PWD/out"
+          MOD_DIR="$PWD/kernel_device_modules-6.6"
+          MOD_REL="../kernel_device_modules-6.6"
+          MAKE_ARGS="ARCH=arm64 LLVM=1 LLVM_IAS=1 CC='ccache clang' O=$OUT KCONFIG_EXT_PREFIX=$MOD_DIR/"
+
+          sed -i 's/-Werror//g' "$MOD_DIR/Kbuild"
+          find "$MOD_DIR" -name "Makefile" -exec sed -i 's/-Werror//g' {} +
+
+          eval make -C common $MAKE_ARGS gki_defconfig
+          ARCH=arm64 ./common/scripts/kconfig/merge_config.sh -m -O "$OUT" \
+            "$OUT/.config" \
+            "$MOD_DIR/arch/arm64/configs/mgk_64_k66_defconfig"
+
+          if [ -f "$MOD_DIR/certs/mtk_signing_key.pem" ]; then
+            SIG_KEY="$MOD_DIR/certs/mtk_signing_key.pem"
+          else
+            SIG_KEY="certs/signing_key.pem"
+          fi
+
+          ./common/scripts/config --file "$OUT/.config" \
+            --set-str MODULE_SIG_KEY "$SIG_KEY" \
+            --set-str LOCALVERSION "-4k" \
+            --disable WERROR \
+            --module NOP_USB_XCEIV \
+            --module MTK_MT6382_BDG \
+            --enable RD_XZ
+
+          eval make -C common $MAKE_ARGS olddefconfig
+          eval make -C common $MAKE_ARGS -j$(nproc) modules_prepare
+
+          eval make -C common $MAKE_ARGS -j$(nproc) \
+            M="$MOD_REL/drivers/misc/mediatek/usb/usb20" \
+            DEVICE_MODULES_REL_DIR="$MOD_REL" \
+            GKI_DEVICE_MODULES_REL_DIR="$MOD_REL" \
+            DEVICE_MODULES_PATH="$MOD_DIR" \
+            DEVCIE_MODULES_INCLUDE="-I$MOD_DIR/include" \
+            KCFLAGS="-Wno-error -Wno-macro-redefined" \
+            modules
+
+          ls -lh "$MOD_DIR/drivers/misc/mediatek/usb/usb20/musb_hdrc.ko"
+          modinfo -F vermagic "$MOD_DIR/drivers/misc/mediatek/usb/usb20/musb_hdrc.ko"
+
+      - name: Download v69 base image, swap patched musb_hdrc.ko, and repack
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          IMG_NAME: ${{ steps.ver.outputs.img_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/v69 work/unpack work/ramdisk work/out
+          gh release download kalashnikov-ts12-v69 --repo "${REPO}" --dir work/v69
+          BASE_IMG=$(find work/v69 -name "*.img" | head -n 1)
+          echo "Unpacking: ${BASE_IMG}"
+
+          python3 /tmp/mkbootimg/unpack_bootimg.py \
+            --boot_img "${BASE_IMG}" \
+            --out work/unpack \
+            --format=mkbootimg > work/unpack/mkbootimg.args
+
+          RD="work/unpack/ramdisk"
+          FILE_TYPE=$(file -b "${RD}")
+          pushd work/ramdisk >/dev/null
+          if echo "${FILE_TYPE}" | grep -qi "gzip"; then
+            RD_COMP="gzip"; gzip -dc "../unpack/ramdisk" | cpio -idm --quiet
+          elif echo "${FILE_TYPE}" | grep -qi "LZ4"; then
+            RD_COMP="lz4"; lz4 -dc "../unpack/ramdisk" | cpio -idm --quiet
+          elif echo "${FILE_TYPE}" | grep -qi "XZ"; then
+            RD_COMP="xz"; xz -dc "../unpack/ramdisk" | cpio -idm --quiet
+          else
+            RD_COMP="none"; cpio -idm --quiet < "../unpack/ramdisk"
+          fi
+          popd >/dev/null
+
+          OLD_VM=$(modinfo -F vermagic work/ramdisk/lib/modules/musb_hdrc.ko)
+          NEW_KO="ack/kernel_device_modules-6.6/drivers/misc/mediatek/usb/usb20/musb_hdrc.ko"
+          NEW_VM=$(modinfo -F vermagic "${NEW_KO}")
+          echo "Old vermagic: ${OLD_VM}"
+          echo "New vermagic: ${NEW_VM}"
+          if [ "${OLD_VM}" != "${NEW_VM}" ]; then
+            echo "ERROR: vermagic mismatch!"
+            exit 1
+          fi
+
+          cp -f "${NEW_KO}" work/ramdisk/lib/modules/musb_hdrc.ko
+          chmod 0644 work/ramdisk/lib/modules/musb_hdrc.ko
+
+          pushd work/ramdisk >/dev/null
+          case "${RD_COMP}" in
+            gzip) find . | cpio -H newc -o --quiet | gzip -9 > ../unpack/ramdisk.new ;;
+            lz4)  find . | cpio -H newc -o --quiet | lz4 -l -12 --favor-decSpeed > ../unpack/ramdisk.new ;;
+            xz)   find . | cpio -H newc -o --quiet | xz --check=crc32 -9 > ../unpack/ramdisk.new ;;
+            none) find . | cpio -H newc -o --quiet > ../unpack/ramdisk.new ;;
+          esac
+          popd >/dev/null
+          mv -f work/unpack/ramdisk.new work/unpack/ramdisk
+
+          OUT_IMG="work/out/${IMG_NAME}"
+          python3 - "${OUT_IMG}" << 'PYEOF'
+          import shlex, subprocess, sys
+          out_img = sys.argv[1]
+          with open("work/unpack/mkbootimg.args") as f:
+              args = shlex.split(f.read())
+          subprocess.check_call(["python3", "/tmp/mkbootimg/mkbootimg.py"] + args + ["-o", out_img])
+          PYEOF
+
+          SIZE=$(stat -c%s "${OUT_IMG}")
+          echo "Repacked: ${OUT_IMG} (${SIZE} bytes)"
+          test "${SIZE}" -le 33554432
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kalashnikov-kv66-ts${{ steps.ver.outputs.ts }}-v${{ steps.ver.outputs.ver }}
+          path: work/out/*.img
+
+      - name: Publish GitHub Release (regular release, no prerelease)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.title }}
+          prerelease: false
+          make_latest: "true"
+          body: |
+            - Base: `kalashnikov-ts12-v69` (`boot-kalashnikov-ofox-ts12-v69.img`)
+            - Fix: Patched `mt_usb_interrupt()` in `musb_core.c` to log the first 10 `IRQ_NONE` events (`raw_l1`, `mask`, `intrusb`, `intrusbe`, `devctl`) and handle sticky raw L1 / common USB interrupts so `IRQ #194` is not disabled before `adbd` binds.
+            - Reminder: backup `boot_a.img`, flash ONLY `boot_a`, unplug charger on first test boot, never touch `preloader`/`lk`/`nvram`.
+          files: work/out/*.img
