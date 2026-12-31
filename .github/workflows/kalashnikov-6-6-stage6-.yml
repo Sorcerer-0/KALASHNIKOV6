@@ -1,4 +1,4 @@
-name: Kalashnikov-6.6-stage6
+name: Kalashnikov-pre-boot-stage-6
 
 on:
   workflow_dispatch:
@@ -16,10 +16,10 @@ on:
 
 permissions:
   actions: read
-  contents: read
+  contents: write
 
 jobs:
-  stage6-inject-and-pack:
+  pre-boot-stage6:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
@@ -60,7 +60,17 @@ jobs:
           github-token: ${{ github.token }}
           path: prev_artifact
 
-      - name: Recompile x6831-mt6768.dtb (minimal bootargs)
+      - name: Inspect Stage 5 artifact contents (.ko discovery)
+        run: |
+          echo "=== Files inside prev_artifact ==="
+          find prev_artifact -maxdepth 4 -type f | head -n 60
+          KO_COUNT=$(find prev_artifact -name '*.ko' | wc -l)
+          echo "Total .ko files found in prev_artifact: $KO_COUNT"
+          if [ "$KO_COUNT" -gt 0 ]; then
+            find prev_artifact -name '*.ko' | head -n 30
+          fi
+
+      - name: Compile x6831-mt6768.dtb and patch missing DTBO __symbols__
         run: |
           set -e
           MOD_DIR="$PWD/kernel_device_modules-6.6"
@@ -96,11 +106,101 @@ jobs:
             -@ \
             -Wno-unit_address_vs_reg \
             -Wno-avoid_unnecessary_addr_size \
-            -o "$OUT/x6831-mt6768.dtb" \
+            -o "$OUT/x6831-mt6768.raw.dtb" \
             "$OUT/x6831-mt6768.pp.dts"
 
-          echo "=== Verified /chosen bootargs in compiled DTB ==="
+          dtc -I dtb -O dts -o "$OUT/x6831-mt6768.decompiled.dts" "$OUT/x6831-mt6768.raw.dtb" 2>/dev/null
+
+          python3 - << 'PYEOF'
+          import re
+
+          dts_path = "out/dts/x6831-mt6768.decompiled.dts"
+          out_path = "out/dts/x6831-mt6768.patched.dts"
+          txt = open(dts_path, "r", errors="ignore").read()
+
+          # Map regulator-name -> full DT node path
+          stack = []
+          reg_paths = {}
+          node_paths = []
+          for line in txt.splitlines():
+              s = line.strip()
+              m_open = re.match(r'^([a-zA-Z0-9_,@.-]+)\s*\{$', s)
+              if m_open:
+                  name = m_open.group(1)
+                  if name == "/":
+                      stack = [""]
+                  else:
+                      stack.append(name)
+                  full = "/".join(stack) or "/"
+                  node_paths.append(full)
+                  continue
+              if s == "};":
+                  if stack:
+                      stack.pop()
+                  continue
+              m_reg = re.match(r'^regulator-name\s*=\s*"([^"]+)";', s)
+              if m_reg:
+                  full = "/".join(stack) or "/"
+                  reg_paths[m_reg.group(1)] = full
+
+          wanted_ldo = {
+              "mt_pmic_vio28_ldo_reg": ["vio28", "ldo_vio28"],
+              "mt_pmic_vio18_ldo_reg": ["vio18", "ldo_vio18"],
+              "mt_pmic_vcama1_ldo_reg": ["vcama1", "ldo_vcama1"],
+              "mt_pmic_vcama2_ldo_reg": ["vcama2", "ldo_vcama2"],
+              "mt_pmic_vsim1_ldo_reg": ["vsim1", "ldo_vsim1"],
+              "mt_pmic_vsim2_ldo_reg": ["vsim2", "ldo_vsim2"],
+              "mt_pmic_vcamd_ldo_reg": ["vcamd", "ldo_vcamd"],
+              "mt_pmic_vcamio_ldo_reg": ["vcamio", "ldo_vcamio"],
+              "mt_pmic_vldo28_ldo_reg": ["vldo28", "ldo_vldo28"],
+          }
+
+          sym_m = re.search(r'(\t__symbols__\s*\{)(.*?)(\n\t\};)', txt, re.S)
+          if not sym_m:
+              raise RuntimeError("__symbols__ node missing from compiled DTB")
+
+          existing_syms = sym_m.group(2)
+          add_lines = []
+          for sym_name, candidates in wanted_ldo.items():
+              if re.search(rf'\b{re.escape(sym_name)}\s*=', existing_syms):
+                  print(f"OK (exists): {sym_name}")
+                  continue
+              target = None
+              for c in candidates:
+                  if c in reg_paths:
+                      target = reg_paths[c]
+                      break
+              if not target:
+                  for np in node_paths:
+                      tail = np.rsplit("/", 1)[-1]
+                      if tail in candidates:
+                          target = np
+                          break
+              if target:
+                  add_lines.append(f'\t\t{sym_name} = "{target}";')
+                  print(f"PATCHED: {sym_name} -> {target}")
+              else:
+                  print(f"WARN (node not found): {sym_name}")
+
+          if add_lines:
+              new_syms = existing_syms + "\n" + "\n".join(add_lines)
+              txt = txt[:sym_m.start(2)] + new_syms + txt[sym_m.end(2):]
+
+          with open(out_path, "w") as f:
+              f.write(txt)
+          print(f"Wrote {out_path} (+{len(add_lines)} PMIC symbols)")
+          PYEOF
+
+          dtc -I dts -O dtb \
+            -Wno-unit_address_vs_reg \
+            -Wno-avoid_unnecessary_addr_size \
+            -o "$OUT/x6831-mt6768.dtb" \
+            "$OUT/x6831-mt6768.patched.dts"
+
+          echo "=== Verified /chosen bootargs in final DTB ==="
           dtc -I dtb -O dts "$OUT/x6831-mt6768.dtb" 2>/dev/null | grep -A 3 "chosen {"
+          echo "=== Verified mt_pmic_* symbols in final DTB ==="
+          dtc -I dtb -O dts "$OUT/x6831-mt6768.dtb" 2>/dev/null | grep "mt_pmic_" | head -n 20
           ls -lh "$OUT/x6831-mt6768.dtb"
 
       - name: Strip essential .ko modules, wrap DT table, inject into ramdisk, and pack Header v2
@@ -150,8 +250,8 @@ jobs:
           DTB_ADDR = BASE + 0x0bc80000       # 0x4bc80000
           OS_VERSION = 0x18000186            # 12.0.0 / 2024-06
           HEADER_SIZE = 1660
-          BOARD = b"CY-X6831-V7520"
-          CMDLINE = b"bootopt=64S3,32N2,64N2"
+          BOARD = b""                        # Empty for minimal LK cmdline diagnostic
+          CMDLINE = b""                      # Empty for minimal LK cmdline diagnostic
           BUILD_NUM = os.environ.get("BUILD_NUM", "0")
 
           def pad(b, page=PAGESIZE):
@@ -159,15 +259,21 @@ jobs:
               return b + (b"\x00" * (page - rem) if rem else b"")
 
           def wrap_dt_table(fdt_bytes):
-              if fdt_bytes[:4] == b"\xd7\xb7\xab\x1e":
-                  return fdt_bytes
               dt_size = len(fdt_bytes)
               total_size = 64 + dt_size
-              dt_hdr = struct.pack(">8I", 0xd7b7ab1e, total_size, 32, 32, 1, 32, 2048, 0)
-              dt_ent = struct.pack(">8I", dt_size, 64, 0, 0, 0, 0, 0, 0)
-              wrapped = dt_hdr + dt_ent + fdt_bytes
-              print(f"Wrapped FDT ({dt_size} bytes) into Android DT Table ({len(wrapped)} bytes, magic=0x{wrapped[:4].hex()})")
-              return wrapped
+              hdr = struct.pack(
+                  ">8I",
+                  0xD7B7AB1E,  # DT Table magic
+                  total_size,
+                  32,          # header_size
+                  32,          # dt_entry_size
+                  1,           # dt_entry_count
+                  32,          # dt_entries_offset
+                  PAGESIZE,
+                  0,           # version
+              )
+              entry = struct.pack(">8I", dt_size, 64, 0, 0, 0, 0, 0, 0)
+              return hdr + entry + fdt_bytes
 
           def find_kernel_bytes(root_dir):
               for dp, _, fns in os.walk(root_dir):
@@ -211,21 +317,20 @@ jobs:
                           load_lines = [l.strip() for l in open(os.path.join(staged_dir, fn)) if l.strip()]
 
                   rc_path = os.path.join(tmp, "init.kalashnikov_modules.rc")
-                  if load_lines:
-                      with open(rc_path, "w") as f:
-                          f.write("on init\n")
-                          for ko in load_lines:
-                              f.write(f"    insmod /lib/modules/{ko}\n")
-                      for rc_cand in ["init.recovery.mt6768.rc", "init.rc"]:
-                          cand_path = os.path.join(tmp, rc_cand)
-                          if os.path.exists(cand_path):
-                              txt = open(cand_path, "r", errors="ignore").read()
-                              imp = "import /init.kalashnikov_modules.rc"
-                              if imp not in txt:
-                                  with open(cand_path, "w") as f:
-                                      f.write(imp + "\n" + txt)
-                              print(f"Hooked {imp} in {rc_cand}")
-                              break
+                  with open(rc_path, "w") as f:
+                      f.write("on init\n")
+                      for ko in load_lines:
+                          f.write(f"    insmod /lib/modules/{ko}\n")
+                  for rc_cand in ["init.recovery.mt6768.rc", "init.rc"]:
+                      cand_path = os.path.join(tmp, rc_cand)
+                      if os.path.exists(cand_path):
+                          txt = open(cand_path, "r", errors="ignore").read()
+                          imp = "import /init.kalashnikov_modules.rc"
+                          if imp not in txt:
+                              with open(cand_path, "w") as f:
+                                  f.write(imp + "\n" + txt)
+                          print(f"Hooked {imp} in {rc_cand}")
+                          break
 
                   file_list = subprocess.check_output(["find", "."], cwd=tmp)
                   new_cpio = subprocess.check_output(
@@ -266,25 +371,65 @@ jobs:
               assert len(img) <= MAX_BOOT_SIZE, f"{out_path} too large: {len(img)} > {MAX_BOOT_SIZE}"
               with open(out_path, "wb") as f:
                   f.write(img)
-              print(f"Packed {os.path.basename(out_path)}: tags=0x{TAGS_ADDR:x} dtb=0x{DTB_ADDR:x} dtb_magic=0x{dtb_bytes[:4].hex()} total={len(img)} bytes ({len(img)/1048576:.2f} MiB)")
+              print(f"Packed {os.path.basename(out_path)}: tags=0x{TAGS_ADDR:x} dtb=0x{DTB_ADDR:x} dtb_magic=0x{struct.unpack('>I', dtb_bytes[:4])[0]:08x} total={len(img)} bytes ({len(img)/1048576:.2f} MiB)")
 
           kernel = find_kernel_bytes("prev_artifact")
-          dtb = wrap_dt_table(open("out/dts/x6831-mt6768.dtb", "rb").read())
+          fdt = open("out/dts/x6831-mt6768.dtb", "rb").read()
+          dtb_table = wrap_dt_table(fdt)
+          print(f"Wrapped FDT ({len(fdt)} bytes) into Android DT Table ({len(dtb_table)} bytes, magic=0x{struct.unpack('>I', dtb_table[:4])[0]:08x})")
 
-          for label, gz_path, out_name in [
-              ("OrangeFox", "kernel_device_modules-6.6/.github/boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-b{BUILD_NUM}.img"),
-              ("TWRP", "kernel_device_modules-6.6/.github/twrp_base.img.gz", f"pkg/images/boot-kalashnikov-twrp-b{BUILD_NUM}.img"),
-          ]:
-              if os.path.exists(gz_path):
-                  rd = inject_modules_and_recompress(gz_path, "staged_ko")
-                  pack_v2(kernel, rd, dtb, out_name)
-              else:
-                  print(f"SKIP {label}: {gz_path} not found")
+          bases = [
+              ("boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-b{BUILD_NUM}.img"),
+              ("twrp_base.img.gz", f"pkg/images/boot-kalashnikov-twrp-b{BUILD_NUM}.img"),
+          ]
+          for base_name, out_path in bases:
+              matches = [os.path.join(dp, base_name) for dp, _, fns in os.walk("kernel_device_modules-6.6") if base_name in fns]
+              if not matches:
+                  print(f"WARN: {base_name} not found, skipping")
+                  continue
+              rd_xz = inject_modules_and_recompress(matches[0], "staged_ko")
+              pack_v2(kernel, rd_xz, dtb_table, out_path)
           PYEOF
 
-      - name: Upload Stage 6 images
+      - name: Generate Release Notes & CHANGELOG
+        env:
+          BUILD_NUM: ${{ github.run_number }}
+          STAGE5_RUN_ID: ${{ inputs.artifact_run_id }}
+        run: |
+          cat > pkg/RELEASE_NOTES.md << EOF
+          # Kalashnikov 6.6 Pre-Boot Stage 6 (b${BUILD_NUM})
+
+          ## Bug Analysis (from R6.4 & R6.402 logs)
+          - **Verified Fixed:** LK \`mt_boot.c:538\` ASSERT (\`dtb_kernel_addr\`) is gone with \`TAGS_ADDR = 0x4bc80000\`, and Android DT Table header (\`0xd7b7ab1e\`) parses cleanly.
+          - **New Root Cause Found:** \`ufdt_apply_overlay()\` failed on **both** normal and recovery boots because \`mt_pmic_vsim1_ldo_reg\` was missing from the 6.6 DTB \`__symbols__\` table.
+          - **Open Blocker:** \`panic (caller 0x4c426933): [ERROR] CMDLINE overflow\` still fires right after \`[Efuse] hw sbc is enable\` (preceded by \`[OTA DISABLE FEC]add fec cloud flag to cmdline failed\`) on both \`load boot image\` and \`load recovery image\`.
+          - **Module Packaging Gap:** Stage 5 artifact lookup returned \`0\` matched \`.ko\` files in run \`52889494921\`.
+
+          ## Fixes in b${BUILD_NUM}
+          - Added automatic \`__symbols__\` patcher mapping \`regulator-name\` nodes (\`vsim1\`, \`vsim2\`, \`vio28\`, \`vio18\`, \`vcama1\`, \`vcama2\`, \`vcamd\`, \`vcamio\`, \`vldo28\`) to stock \`dtbo_0.dts\` \`mt_pmic_*_ldo_reg\` symbol names.
+          - Set Header v2 \`CMDLINE = b""\` and \`BOARD = b""\` to free 36 extra bytes in LK's cmdline buffer during diagnosis.
+          - Added full \`prev_artifact\` file / \`.ko\` listing step to diagnose missing kernel modules.
+          - Reuses Stage 5 artifact from run \`${STAGE5_RUN_ID}\`.
+
+          ## Safety Notes
+          - Back up working \`boot_a.img\` before flashing.
+          - Flash only one slot (never \`boot_a\` and \`boot_b\` together).
+          - Unplug charger on first test boot.
+          EOF
+
+      - name: Upload Stage 6 Artifact
         uses: actions/upload-artifact@v4
         with:
           name: kalashnikov-6.6-stage6-b${{ github.run_number }}
-          path: pkg/images/
-          retention-days: 14
+          path: pkg/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: kalashnikov-pre-boot-stage6-b${{ github.run_number }}
+          name: Kalashnikov 6.6 Pre-Boot Stage 6 (b${{ github.run_number }})
+          body_path: pkg/RELEASE_NOTES.md
+          prerelease: true
+          files: |
+            pkg/images/*.img
+            pkg/images/*.dtb
