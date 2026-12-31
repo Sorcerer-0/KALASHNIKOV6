@@ -1,4 +1,4 @@
-name: Kalashnikov Check MUSB Init
+name: Kalashnikov Check MUSB Entry
 
 on:
   workflow_dispatch:
@@ -14,32 +14,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Read musb_hdrc module_init in usb/usb20
+      - name: Inspect usb20 Makefile, musb_main/musb.c and module_platform_driver
         run: |
           set +e
           DIR="drivers/misc/mediatek/usb/usb20"
-          echo "=== 1. initcall / module_init references ==="
-          grep -rnE "module_init|subsys_initcall|late_initcall|fs_initcall|device_initcall|arch_initcall|postcore_initcall|musb_init" "$DIR" 2>/dev/null | head -n 60 || true
+          echo "=== 1. usb20/Makefile ==="
+          cat "$DIR/Makefile"
 
           echo ""
-          echo "=== 2. musb_core.c __init functions ==="
-          grep -nB 2 -A 40 "static int __init\|__init musb_" "$DIR/musb_core.c" 2>/dev/null | head -n 120 || true
+          echo "=== 2. Any module_platform_driver / init_module / of_device_id in usb20 ==="
+          grep -rnE "module_platform_driver|module_driver|init_module|of_device_id|platform_driver_register" "$DIR" 2>/dev/null || true
 
           echo ""
-          echo "=== 3. musb_core.c platform_driver / probe ==="
-          grep -nB 1 -A 25 "musb_init(\|musb_driver\|mt_usb_driver" "$DIR/musb_core.c" 2>/dev/null | head -n 80 || true
+          echo "=== 3. musb_main/musb.c ==="
+          if [ -f "$DIR/musb_main/musb.c" ]; then
+            cat -n "$DIR/musb_main/musb.c"
+          else
+            echo "musb_main/musb.c not found"
+          fi
 
           echo ""
-          echo "=== 4. usb20_host.c & musb_dr.c init ==="
-          for f in "$DIR/usb20_host.c" "$DIR/musb_dr.c" "$DIR/musb_gadget.c"; do
-            if [ -f "$f" ]; then
-              echo ">>> $f"
-              grep -nB 2 -A 25 "static int __init\|module_init\|late_initcall" "$f" 2>/dev/null | head -n 60 || true
-            fi
-          done
-
-      - name: Check BDG function definitions for EXPORT_SYMBOL
-        run: |
-          set +e
-          echo "=== BDG/mt6382 symbols in mtk_disp_bdg.c ==="
-          grep -nE "^(void|int|unsigned int|bool) (BDG_|get_mt6382_|is_bdg_)" drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_bdg.c 2>/dev/null | head -n 40 || true
+          echo "=== 4. Tail of musb_core.c ==="
+          tail -n 60 "$DIR/musb_core.c"
