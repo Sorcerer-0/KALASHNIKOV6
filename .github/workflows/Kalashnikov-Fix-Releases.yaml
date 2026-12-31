@@ -1,0 +1,46 @@
+name: Kalashnikov Fix Release Order
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unmark-prereleases:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove pre-release flag from all releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          echo "=== Fetching all releases from ${REPO} ==="
+          PRERELEASE_TAGS=$(gh release list \
+            --repo "${REPO}" \
+            --limit 200 \
+            --json tagName,isPrerelease \
+            --jq '.[] | select(.isPrerelease == true) | .tagName')
+
+          if [ -z "${PRERELEASE_TAGS}" ]; then
+            echo "No pre-release tags found."
+          else
+            COUNT=0
+            while IFS= read -r tag; do
+              [ -z "${tag}" ] && continue
+              echo "Converting to regular release: ${tag}"
+              gh release edit "${tag}" --repo "${REPO}" --prerelease=false
+              COUNT=$((COUNT + 1))
+            done <<< "${PRERELEASE_TAGS}"
+            echo "Updated ${COUNT} releases to regular releases."
+          fi
+
+          echo "=== Setting kalashnikov-ts12-v64 as Latest if present ==="
+          if gh release view "kalashnikov-ts12-v64" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release edit "kalashnikov-ts12-v64" --repo "${REPO}" --prerelease=false --latest
+          fi
+
+          echo "=== Final release list (top 40) ==="
+          gh release list --repo "${REPO}" --limit 40
