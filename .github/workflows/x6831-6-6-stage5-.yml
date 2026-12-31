@@ -142,7 +142,7 @@ jobs:
           find "$MOD_DIR" -name "*.ko" -exec cp {} "$PKG/modules/" \;
 
           python3 - << 'PYEOF'
-          import gzip, os, struct
+          import gzip, os, struct, subprocess
 
           MAX_BOOT_SIZE = 33554432  # 32.00 MiB
           PAGESIZE = 2048
@@ -161,13 +161,23 @@ jobs:
               rem = len(b) % page
               return b + (b"\x00" * (page - rem) if rem else b"")
 
-          def extract_ramdisk(gz_path):
+          def extract_and_recompress_ramdisk(gz_path):
               raw = gzip.open(gz_path, "rb").read()
               assert raw[:8] == b"ANDROID!", f"Bad magic in {gz_path}"
               ksize, _, rsize, _, ssize, _, _, psize = struct.unpack("<8I", raw[8:40])
               kpages = (ksize + psize - 1) // psize
               roff = psize + kpages * psize
-              return raw[roff:roff + rsize]
+              rd = raw[roff:roff + rsize]
+              # Recompress gzip ramdisk with XZ (crc32) so total stays <= 32 MiB
+              if rd[:2] == b"\x1f\x8b":
+                  cpio = gzip.decompress(rd)
+                  xz_rd = subprocess.check_output(
+                      ["xz", "--check=crc32", "-6", "-T0", "-c"],
+                      input=cpio,
+                  )
+                  print(f"Ramdisk recompressed: {len(rd)} (gzip) -> {len(xz_rd)} (xz)")
+                  return xz_rd
+              return rd
 
           def pack_v2(kernel_bytes, ramdisk_bytes, dtb_bytes, out_path):
               hdr = bytearray()
@@ -205,7 +215,7 @@ jobs:
               ("TWRP", "kernel_device_modules-6.6/.github/twrp_base.img.gz", "pkg/images/boot-kalashnikov-twrp.img"),
           ]:
               if os.path.exists(gz_path):
-                  rd = extract_ramdisk(gz_path)
+                  rd = extract_and_recompress_ramdisk(gz_path)
                   pack_v2(kernel, rd, dtb, out_name)
               else:
                   print(f"SKIP {label}: {gz_path} not found")
