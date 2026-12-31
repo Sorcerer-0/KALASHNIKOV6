@@ -1,4 +1,4 @@
-name: x6831-6.6-stage5
+name: Kalashnikov-x6831-6.6-stage5
 
 on:
   workflow_dispatch:
@@ -63,6 +63,7 @@ jobs:
             -d MODULE_SIG_ALL \
             -d MODULE_SIG_FORCE \
             --set-str MODULE_SIG_KEY "" \
+            --set-str LOCALVERSION "-Kalashnikov" \
             -e RD_XZ \
             -m CHARGER_RT9471 \
             -m MTK_CHARGER \
@@ -109,6 +110,7 @@ jobs:
           EOF
 
           clang -E -nostdinc \
+            -I"$MOD_DIR/arch/arm64/boot/dts" \
             -I"$DTS_DIR" \
             -I"$MOD_DIR/include" \
             -I"$PWD/common-6.6/include" \
@@ -199,8 +201,8 @@ jobs:
           dtb = open("out/dts/x6831-mt6768.dtb", "rb").read()
 
           for label, gz_path, out_name in [
-              ("OrangeFox", "kernel_device_modules-6.6/.github/boot_base.img.gz", "pkg/images/boot-x6831-6.6-ofox.img"),
-              ("TWRP", "kernel_device_modules-6.6/.github/twrp_base.img.gz", "pkg/images/boot-x6831-6.6-twrp.img"),
+              ("OrangeFox", "kernel_device_modules-6.6/.github/boot_base.img.gz", "pkg/images/boot-kalashnikov-ofox.img"),
+              ("TWRP", "kernel_device_modules-6.6/.github/twrp_base.img.gz", "pkg/images/boot-kalashnikov-twrp.img"),
           ]:
               if os.path.exists(gz_path):
                   rd = extract_ramdisk(gz_path)
@@ -212,10 +214,9 @@ jobs:
       - name: Upload Stage 5 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: mtk-6.6-stage5
+          name: kalashnikov-6.6-stage5
           path: |
             pkg/images/
             pkg/modules/
             out/dts/x6831-mt6768.dtb
           retention-days: 14
-#V2
