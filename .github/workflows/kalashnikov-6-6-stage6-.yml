@@ -1,4 +1,4 @@
-name: Kalashnikov-KV-6-6-Pre-Boot-TS7
+name: Kalashnikov-KV-6-6-Pre-Boot-TS8
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ permissions:
   contents: write
 
 env:
-  TS_NUM: "7"
+  TS_NUM: "8"
 
 jobs:
   pre-boot-stage6:
@@ -124,7 +124,7 @@ jobs:
 
           ls -lh "$OUT/x6831-mt6768.dtb"
 
-      - name: Auto-resolve .ko + deps, fix relative modules.dep, pack Header v2
+      - name: Auto-resolve .ko + deps, check duplicate symbols, pack Header v2
         env:
           VER: v${{ github.run_number }}
           TS_TAG: ts${{ env.TS_NUM }}-v${{ github.run_number }}
@@ -148,7 +148,12 @@ jobs:
           HEADER_SIZE = 1660
           BOARD = b""
           CMDLINE = b"bootopt=64S3,32N2,64N2"
-          TS_TAG = os.environ.get("TS_TAG", "ts7-v0")
+          TS_TAG = os.environ.get("TS_TAG", "ts8-v0")
+
+          EXCLUDE_MODS = {
+              "mtk_scpsys_bringup",
+              "scpsys_dummy",
+          }
 
           # 1. Index all .ko files inside prev_artifact
           ko_map = {}
@@ -178,12 +183,26 @@ jobs:
               except Exception:
                   return []
 
+          def get_exported_symbols(path):
+              try:
+                  out = subprocess.check_output(["llvm-nm", "--defined-only", path], text=True, stderr=subprocess.DEVNULL)
+                  syms = set()
+                  for ln in out.splitlines():
+                      parts = ln.split()
+                      if len(parts) >= 3:
+                          name = parts[2]
+                          if name.startswith("__ksymtab_"):
+                              syms.add(name[len("__ksymtab_"):])
+                  return syms
+              except Exception:
+                  return set()
+
           # 2. Seed list: clocks/power/pinctrl/pmic-wrap/mt6358 + eMMC/MSDC + charger + touch
           seed_patterns = [
               r"^clk_common$",
               r"^clk_mt6768",
               r"^clk_bringup$",
-              r"^mtk_scpsys",
+              r"^mtk_scpsys$",
               r"^mtk_pm_domain",
               r"^pinctrl_mt6768",
               r"^pinctrl_mtk_v2$",
@@ -219,6 +238,8 @@ jobs:
           seeds = []
           for pat in seed_patterns:
               for k in sorted(ko_map):
+                  if k in EXCLUDE_MODS:
+                      continue
                   if re.search(pat, k) and k not in seeds:
                       seeds.append(k)
 
@@ -229,13 +250,13 @@ jobs:
           deps_map = {}
 
           def resolve(mod):
-              if mod in visited or mod not in ko_map:
+              if mod in EXCLUDE_MODS or mod in visited or mod not in ko_map:
                   return
               if mod in visiting:
                   return
               visiting.add(mod)
               deps = get_depends(ko_map[mod])
-              deps_map[mod] = [d for d in deps if d in ko_map]
+              deps_map[mod] = [d for d in deps if d in ko_map and d not in EXCLUDE_MODS]
               for d in deps_map[mod]:
                   resolve(d)
               visiting.remove(mod)
@@ -245,9 +266,27 @@ jobs:
           for s in seeds:
               resolve(s)
 
-          print(f"Resolved {len(order)} modules (seeds + recursive depends)")
+          print(f"Resolved {len(order)} modules (before duplicate-symbol filter)")
 
-          # 4. Copy + strip debug symbols into staged_ko and generate Android libmodprobe-compatible metadata
+          # 4. Detect duplicate exported symbols (__ksymtab_*) to prevent init abort
+          sym_owner = {}
+          filtered_order = []
+          skipped_dups = []
+          for m in order:
+              syms = get_exported_symbols(ko_map[m])
+              dups = [(s, sym_owner[s]) for s in sorted(syms) if s in sym_owner]
+              if dups:
+                  print(f"SKIP DUPLICATE SYMBOL MOD: {m} -> {dups[:5]}")
+                  skipped_dups.append((m, dups[:5]))
+                  continue
+              for s in syms:
+                  sym_owner[s] = m
+              filtered_order.append(m)
+
+          order = filtered_order
+          print(f"Kept {len(order)} modules after duplicate-symbol check (skipped {len(skipped_dups)})")
+
+          # 5. Copy + strip debug symbols into staged_ko and generate Android libmodprobe-compatible metadata
           staged_dir = "staged_ko"
           total_bytes = 0
           kept = []
@@ -292,7 +331,6 @@ jobs:
           with open(os.path.join(staged_dir, "modules.blocklist"), "w") as f:
               pass
 
-          # Sanity checks so "malformed module name: /lib/modules/" can never recur
           for check_name in ("modules.load", "modules.load.recovery", "modules.dep"):
               txt = open(os.path.join(staged_dir, check_name)).read()
               assert "/lib/modules/" not in txt, f"ERROR: /lib/modules/ found in {check_name}!"
@@ -348,11 +386,6 @@ jobs:
                   if os.path.isdir(mod_dst):
                       existing = sorted(os.listdir(mod_dst))
                       print(f"Existing files in {os.path.basename(gz_path)} lib/modules ({len(existing)}): {', '.join(existing[:20])}")
-                      for old_meta in ("modules.load", "modules.load.recovery", "modules.dep", "modules.alias", "modules.softdep", "modules.blocklist"):
-                          old_p = os.path.join(mod_dst, old_meta)
-                          if os.path.exists(old_p):
-                              old_txt = open(old_p, "r", errors="ignore").read().strip().splitlines()
-                              print(f"  OLD {old_meta} ({len(old_txt)} lines): {old_txt[:5]}")
                   os.makedirs(mod_dst, exist_ok=True)
 
                   for fn in sorted(os.listdir(staged_dir)):
@@ -447,18 +480,18 @@ jobs:
           cat > pkg/RELEASE_NOTES.md << EOF
           # Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (${VER})
 
-          ## R9 Log Analysis
-          - \`initrd\` grew from \`14640K\` (Rb8) to \`16596K\` (R9), confirming \`.ko\` injection succeeded.
-          - Exact blocker found in \`console-ramoops-0\`:
-            - \`init: malformed module name: /lib/modules/\`
-            - \`init: LoadWithAliases was unable to load /lib/modules/\`
-          - Root cause: \`modules.dep\` contained absolute \`/lib/modules/\` paths instead of relative filenames expected by Android \`libmodprobe\`.
+          ## Milestone Reached in R10 (v10)
+          - **FIRST \`.ko\` MODULE LOADING IN \`first_stage_init\`!**
+            - \`aee_aed.ko\` — Loaded cleanly (\`aee kernel api ready\`)
+            - \`clk-common.ko\` — Loaded cleanly
+            - \`clk-bringup.ko\` — Loaded cleanly
+            - \`mtk-scpsys.ko\` — Loaded cleanly
+          - **Exact Blocker Found in R10:** \`mtk-scpsys-bringup.ko\` failed with \`scpsys_dummy: exports duplicate symbol init_scp (owned by mtk_scpsys)\`, causing \`first_stage_init\` to reboot to \`bootloader\`.
 
           ## Fixes in TS ${TS_NUM} (${VER})
-          - Naming updated to **\`Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (${VER})\`** (TS increments only on major milestones; run number never resets).
-          - Fixed \`modules.dep\` to use **relative filenames only** (\`<mod>.ko: <dep>.ko\`), verified by Python assertions.
-          - Wrote both \`modules.load\` and \`modules.load.recovery\` with bare filenames only and logged pre-existing base ramdisk \`lib/modules/\` metadata.
-          - Auto-resolved eMMC/MSDC, clk, pinctrl, pwrap, mt6358, regulator, charger, and touch \`.ko\` modules from Stage 4 (\`${SRC_RUN_ID}\`).
+          - Bumped milestone tag to **TS ${TS_NUM}** (\`Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (${VER})\`).
+          - Explicitly excluded \`mtk_scpsys_bringup\` / \`scpsys_dummy\` and tightened regex to \`^mtk_scpsys$\`.
+          - Added automatic \`llvm-nm\` duplicate exported symbol (\`__ksymtab_*\`) detector to skip any conflicting modules before packing.
 
           ## Safety Notes
           - Keep a backup of your working \`boot_a.img\` before flashing.
