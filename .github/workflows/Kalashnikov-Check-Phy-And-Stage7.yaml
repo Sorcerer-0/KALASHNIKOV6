@@ -1,0 +1,39 @@
+name: Kalashnikov-Check-Phy-And-Stage7
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Download ts9-v1 artifact and search for phy modules
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/ts9
+          gh run download 52909594712 --repo "${REPO}" -n kalashnikov-kv66-ts9-v1 --dir work/ts9
+
+          echo "=== Any *phy* or *usb* .ko files in work/ts9/ko ==="
+          find work/ts9 -type f \( -iname "*phy*.ko" -o -iname "*nop*.ko" -o -iname "*musb*.ko" \) | sort || true
+
+          echo "=== modules_list.txt matches for phy-generic / nop ==="
+          grep -inE "phy-generic|phy_generic|nop.usb|usb_phy_generic" work/ts9/modules_list.txt || echo "NONE in modules_list.txt"
+
+      - name: Show Stage 7 collect step
+        run: |
+          set -euo pipefail
+          WF=$(ls .github/workflows/*Stage7* .github/workflows/*stage7* 2>/dev/null | head -n 1 || true)
+          echo "=== Found workflow: ${WF:-NONE} ==="
+          if [ -n "${WF}" ]; then
+            cat "${WF}"
+          fi
