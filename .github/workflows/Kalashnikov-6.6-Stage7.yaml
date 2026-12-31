@@ -36,7 +36,7 @@ jobs:
       - name: Compute monotonic version
         id: ver
         run: |
-          VER_NUM=$(( ${GITHUB_RUN_NUMBER} + ${VER_OFFSET} ))
+          VER_NUM=$(( ${GITHUB_RUN_NUMBER} +${VER_OFFSET} ))
           echo "ver_num=${VER_NUM}" >> "$GITHUB_OUTPUT"
           echo "ver_tag=v${VER_NUM}" >> "$GITHUB_OUTPUT"
           echo "ts_tag=ts${TS_NUM}-v${VER_NUM}" >> "$GITHUB_OUTPUT"
@@ -158,10 +158,6 @@ jobs:
             fi
           done
 
-          echo "=== Decompiled DTB: pwrap / mt6358 / mt6397 / mmc@11230000 ==="
-          dtc -I dtb -O dts -q out/dts/x6831-mt6768.dtb -o /tmp/check.dts
-          grep -n -A 18 -E "pwrap@1000d000|mt6358|mt6397|mmc@11230000" /tmp/check.dts | head -n 120 || true
-
       - name: Inject expanded MT6768 .ko stack & pack Header v2
         env:
           VER: ${{ steps.ver.outputs.ver_tag }}
@@ -227,7 +223,7 @@ jobs:
               "mtk-sd.ko",
           ]
 
-          # 3. Extra targeted modules (batch of ~90 modules, stripped, XZ-packed)
+          # 3. Extra targeted modules (stripped, XZ-packed, <= 32 MiB)
           extra_patterns = [
               r"^clk-mt6768.*\.ko$",
               r"^clk-fmeter.*\.ko$",
@@ -261,6 +257,7 @@ jobs:
           ]
 
           exclude_patterns = [
+              r"scpsys[-_]dummy",  # duplicates init_scp from mtk_scpsys
               r"accdet",
               r"audio",
               r"cam",
@@ -297,18 +294,22 @@ jobs:
               return deps
 
           def get_exported_syms(path):
+              # Omit -g so local/hidden __ksymtab_* symbols emitted by LLVM are caught too
               try:
-                  out = subprocess.check_output(["llvm-nm", "--defined-only", "-g", path], text=True, stderr=subprocess.DEVNULL)
+                  out = subprocess.check_output(["llvm-nm", "--defined-only", path], text=True, stderr=subprocess.DEVNULL)
               except Exception:
                   return set()
               syms = set()
               for line in out.splitlines():
                   parts = line.split()
-                  if len(parts) >= 3 and parts[2].startswith("__ksymtab_"):
+                  if len(parts) >= 3 and (
+                      parts[2].startswith("__ksymtab_")
+                      or parts[2].startswith("__crc_")
+                  ):
                       syms.add(parts[2])
               return syms
 
-          seeds = [m for m in core_order if m in ko_map]
+          seeds = [m for m in core_order if m in ko_map and not is_excluded(m)]
           for fn in sorted(ko_map):
               if fn in seeds or is_excluded(fn):
                   continue
@@ -320,11 +321,11 @@ jobs:
           exported_seen = {}
 
           def add_mod(fn):
-              if fn in visited or fn not in ko_map:
+              if fn in visited or fn not in ko_map or is_excluded(fn):
                   return
               visited.add(fn)
               for d in get_deps(ko_map[fn]):
-                  if d in ko_map:
+                  if d in ko_map and not is_excluded(d):
                       add_mod(d)
               syms = get_exported_syms(ko_map[fn])
               dup = [s for s in syms if s in exported_seen]
@@ -349,6 +350,8 @@ jobs:
           for fn in ordered:
               sz = os.path.getsize(os.path.join("staged_ko", fn)) // 1024
               print(f"  {fn} ({sz}K)")
+
+          assert not any("scpsys-dummy" in m or "scpsys_dummy" in m for m in ordered), "scpsys-dummy leaked!"
 
           dep_lines = []
           for fn in ordered:
@@ -378,7 +381,6 @@ jobs:
           )
           dtb_img = dtbo_hdr + dtbo_entry + dtb_raw
 
-          # Exact base .img.gz paths in Sorcerer-0/KALASHNIKOV
           ts_tag = os.environ["TS_TAG"]
           base_targets = [
               ("boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-{ts_tag}.img"),
@@ -475,55 +477,4 @@ jobs:
                   boot_bytes = read_bootimg_bytes(base_path)
                   rd_raw = extract_ramdisk_from_bootimg(boot_bytes, base_path)
                   unpack_ramdisk_to_dir(rd_raw, td)
-                  mod_dir = os.path.join(td, "lib", "modules")
-                  os.makedirs(mod_dir, exist_ok=True)
-                  for fn in ordered:
-                      shutil.copy2(os.path.join("staged_ko", fn), os.path.join(mod_dir, fn))
-                  with open(os.path.join(mod_dir, "modules.load"), "w") as f:
-                      f.write("\n".join(ordered) + "\n")
-                  with open(os.path.join(mod_dir, "modules.dep"), "w") as f:
-                      f.write("\n".join(dep_lines) + "\n")
-                  cpio_len, rd_xz = pack_dir_to_xz_cpio(td)
-                  total = build_bootimg_v2(kernel_bytes, rd_xz, dtb_img, out_img)
-                  print(
-                      f"Packed {out_img}: total={total} bytes ({total/1048576:.2f} MiB), "
-                      f"ramdisk={cpio_len} -> {len(rd_xz)} bytes, ko={len(ordered)}"
-                  )
-
-          if not packed_any:
-              raise SystemExit("ERROR: Neither boot_base.img.gz nor twrp_base.img.gz found in repo!")
-          PYEOF
-
-      - name: Generate Release Notes & CHANGELOG
-        run: |
-          set -e
-          VER_TAG="${{ steps.ver.outputs.ver_tag }}"
-          TS_TAG="${{ steps.ver.outputs.ts_tag }}"
-          REL_NAME="${{ steps.ver.outputs.release_name }}"
-          cat > pkg/RELEASE_NOTES.md << EOF
-          # ${REL_NAME}
-
-          - **Source artifact:** \`${{ inputs.artifact_name }}\` (run \`${{ inputs.artifact_run_id }}\`)
-          - **Changes in ${VER_TAG}:**
-            - Fixed base image lookup to use \`.github/boot_base.img.gz\` and \`.github/twrp_base.img.gz\`
-            - Expanded MT6768 pre-boot \`.ko\` batch (~90 modules: core 20 + CLK/PMIC/MMC/NVMem/RTC/Charger/TCPC stack with transitive dependency ordering & duplicate-symbol guard)
-            - Verified \`mt6397.ko\` (\`mediatek,mt6358\`), \`mtk-pmic-wrap.ko\` (\`mediatek,mt6768-pwrap\`), and \`mtk-sd.ko\` (\`cqhci\` + \`mediatek,mt6779-mmc\`) aliases via CI \`modinfo\`
-            - Hard \`<= 32.00 MiB\` Header v2 size enforcement
-          - **Files:** \`boot-kalashnikov-ofox-${TS_TAG}.img\`, \`boot-kalashnikov-twrp-${TS_TAG}.img\`, \`x6831-mt6768-${TS_TAG}.dtb\`
-          EOF
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: kalashnikov-kv66-${{ steps.ver.outputs.ts_tag }}
-          path: pkg/images/*
-
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -e
-          gh release create "${{ steps.ver.outputs.release_tag }}" \
-            pkg/images/* \
-            --title "${{ steps.ver.outputs.release_name }}" \
-            --notes-file pkg/RELEASE_NOTES.md
+                  mod_dir = os.path.join(td, "lib", "modules
