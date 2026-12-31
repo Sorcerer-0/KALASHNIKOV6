@@ -36,7 +36,7 @@ jobs:
       - name: Compute monotonic version
         id: ver
         run: |
-          VER_NUM=$(( ${GITHUB_RUN_NUMBER} +${VER_OFFSET} ))
+          VER_NUM=$(( ${GITHUB_RUN_NUMBER} + ${VER_OFFSET} ))
           echo "ver_num=${VER_NUM}" >> "$GITHUB_OUTPUT"
           echo "ver_tag=v${VER_NUM}" >> "$GITHUB_OUTPUT"
           echo "ts_tag=ts${TS_NUM}-v${VER_NUM}" >> "$GITHUB_OUTPUT"
@@ -477,4 +477,57 @@ jobs:
                   boot_bytes = read_bootimg_bytes(base_path)
                   rd_raw = extract_ramdisk_from_bootimg(boot_bytes, base_path)
                   unpack_ramdisk_to_dir(rd_raw, td)
-                  mod_dir = os.path.join(td, "lib", "modules
+                  mod_dir = os.path.join(td, "lib", "modules")
+                  os.makedirs(mod_dir, exist_ok=True)
+                  for fn in ordered:
+                      shutil.copy2(os.path.join("staged_ko", fn), os.path.join(mod_dir, fn))
+                  with open(os.path.join(mod_dir, "modules.load"), "w") as f:
+                      f.write("\n".join(ordered) + "\n")
+                  with open(os.path.join(mod_dir, "modules.dep"), "w") as f:
+                      f.write("\n".join(dep_lines) + "\n")
+                  cpio_len, rd_xz = pack_dir_to_xz_cpio(td)
+                  total = build_bootimg_v2(kernel_bytes, rd_xz, dtb_img, out_img)
+                  print(
+                      f"Packed {out_img}: total={total} bytes ({total/1048576:.2f} MiB), "
+                      f"ramdisk={cpio_len} -> {len(rd_xz)} bytes, ko={len(ordered)}"
+                  )
+
+          if not packed_any:
+              raise SystemExit("ERROR: Neither boot_base.img.gz nor twrp_base.img.gz found in repo!")
+          PYEOF
+
+      - name: Generate Release Notes & CHANGELOG
+        run: |
+          set -e
+          VER_TAG="${{ steps.ver.outputs.ver_tag }}"
+          TS_TAG="${{ steps.ver.outputs.ts_tag }}"
+          REL_NAME="${{ steps.ver.outputs.release_name }}"
+          cat > pkg/RELEASE_NOTES.md << EOF
+          # ${REL_NAME}
+
+          - **Source artifact:** \`${{ inputs.artifact_name }}\` (run \`${{ inputs.artifact_run_id }}\`)
+          - **Changes in ${VER_TAG}:**
+            - Excluded \`scpsys-dummy.ko\` (fixes duplicate \`init_scp\` symbol conflict with \`mtk_scpsys\` seen in R21 at \`3.832702s\`)
+            - Upgraded duplicate-symbol guard (\`llvm-nm --defined-only\` checking \`__ksymtab_*\` and \`__crc_*\` without \`-g\`)
+            - Fixed \`gh release create\` with \`--repo "\${GITHUB_REPOSITORY}"\`
+            - Fixed base image lookup to use \`.github/boot_base.img.gz\` and \`.github/twrp_base.img.gz\`
+            - Hard \`<= 32.00 MiB\` Header v2 size enforcement
+          - **Files:** \`boot-kalashnikov-ofox-${TS_TAG}.img\`, \`boot-kalashnikov-twrp-${TS_TAG}.img\`, \`x6831-mt6768-${TS_TAG}.dtb\`
+          EOF
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kalashnikov-kv66-${{ steps.ver.outputs.ts_tag }}
+          path: pkg/images/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          gh release create "${{ steps.ver.outputs.release_tag }}" \
+            pkg/images/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${{ steps.ver.outputs.release_name }}" \
+            --notes-file pkg/RELEASE_NOTES.md
