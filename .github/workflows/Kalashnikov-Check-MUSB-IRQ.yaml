@@ -1,0 +1,32 @@
+name: Kalashnikov-Check-MUSB-IRQ
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-irq:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Inspect mt_usb_interrupt, request_threaded_irq, and usb0 DT node
+        run: |
+          set -euo pipefail
+          echo "=== usb0@11200000 in mt6768.dts ==="
+          grep -n -A 35 "usb0@11200000" arch/arm64/boot/dts/mediatek/mt6768.dts | head -n 40 || true
+
+          echo "=== request_threaded_irq / request_irq in usb20 ==="
+          grep -rn -n -C 6 "request_threaded_irq\|request_irq" drivers/misc/mediatek/usb/usb20/ | head -n 60 || true
+
+          echo "=== mt_usb_interrupt definition ==="
+          LINE=$(grep -rn "static irqreturn_t mt_usb_interrupt" drivers/misc/mediatek/usb/usb20/ | head -n 1 | cut -d: -f1,2 || true)
+          echo "Found at: ${LINE:-NONE}"
+          if [ -n "${LINE}" ]; then
+            FILE=$(echo "${LINE}" | cut -d: -f1)
+            NUM=$(echo "${LINE}" | cut -d: -f2)
+            sed -n "${NUM},$((NUM + 55))p" "${FILE}"
+          fi
