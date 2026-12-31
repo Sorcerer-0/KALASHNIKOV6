@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       artifact_run_id:
-        description: "Green Stage 5 Run ID containing Image/DTB/modules"
+        description: "Previous green Run ID containing Image/boot.img"
         required: true
-        default: "52882769556"
+        default: "52885850179"
         type: string
       artifact_name:
-        description: "Artifact name to download"
-        required: true
-        default: "kalashnikov-6.6-stage5"
+        description: "Artifact name to download (leave blank to auto-download all)"
+        required: false
+        default: ""
         type: string
 
 permissions:
@@ -52,7 +52,7 @@ jobs:
           cd common-6.6
           git sparse-checkout set include/dt-bindings arch/arm64/boot/dts
 
-      - name: Download Stage 5 artifact
+      - name: Download previous artifact
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.artifact_name }}
@@ -200,20 +200,21 @@ jobs:
                           load_lines = [l.strip() for l in open(os.path.join(staged_dir, fn)) if l.strip()]
 
                   rc_path = os.path.join(tmp, "init.kalashnikov_modules.rc")
-                  with open(rc_path, "w") as f:
-                      f.write("on init\n")
-                      for ko in load_lines:
-                          f.write(f"    insmod /lib/modules/{ko}\n")
-                  for rc_cand in ["init.recovery.mt6768.rc", "init.rc"]:
-                      cand_path = os.path.join(tmp, rc_cand)
-                      if os.path.exists(cand_path):
-                          txt = open(cand_path, "r", errors="ignore").read()
-                          imp = "import /init.kalashnikov_modules.rc"
-                          if imp not in txt:
-                              with open(cand_path, "w") as f:
-                                  f.write(imp + "\n" + txt)
-                          print(f"Hooked {imp} in {rc_cand}")
-                          break
+                  if load_lines:
+                      with open(rc_path, "w") as f:
+                          f.write("on init\n")
+                          for ko in load_lines:
+                              f.write(f"    insmod /lib/modules/{ko}\n")
+                      for rc_cand in ["init.recovery.mt6768.rc", "init.rc"]:
+                          cand_path = os.path.join(tmp, rc_cand)
+                          if os.path.exists(cand_path):
+                              txt = open(cand_path, "r", errors="ignore").read()
+                              imp = "import /init.kalashnikov_modules.rc"
+                              if imp not in txt:
+                                  with open(cand_path, "w") as f:
+                                      f.write(imp + "\n" + txt)
+                              print(f"Hooked {imp} in {rc_cand}")
+                              break
 
                   file_list = subprocess.check_output(["find", "."], cwd=tmp)
                   new_cpio = subprocess.check_output(
