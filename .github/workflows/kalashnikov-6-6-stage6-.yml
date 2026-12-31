@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       artifact_run_id:
-        description: "Green Stage 5 Run ID containing Image/DTB/modules"
+        description: "Green Stage 4 Run ID containing Image.gz + 745 dist/ko/*.ko"
         required: true
-        default: "52882769556"
+        default: "52865410678"
         type: string
       artifact_name:
         description: "Artifact name to download"
         required: true
-        default: "kalashnikov-6.6-stage5"
+        default: "mtk-6.6-stage4"
         type: string
 
 permissions:
@@ -22,7 +22,6 @@ jobs:
   pre-boot-stage6:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-
     steps:
       - name: Check out device modules repo
         uses: actions/checkout@v4
@@ -52,7 +51,7 @@ jobs:
           cd common-6.6
           git sparse-checkout set include/dt-bindings arch/arm64/boot/dts
 
-      - name: Download Stage 5 artifact
+      - name: Download Stage 4 artifact (Image.gz + 745 .ko)
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.artifact_name }}
@@ -60,17 +59,13 @@ jobs:
           github-token: ${{ github.token }}
           path: prev_artifact
 
-      - name: Inspect Stage 5 artifact contents (.ko discovery)
+      - name: Inspect prev_artifact contents (.ko discovery)
         run: |
-          echo "=== Files inside prev_artifact ==="
-          find prev_artifact -maxdepth 4 -type f | head -n 60
           KO_COUNT=$(find prev_artifact -name '*.ko' | wc -l)
           echo "Total .ko files found in prev_artifact: $KO_COUNT"
-          if [ "$KO_COUNT" -gt 0 ]; then
-            find prev_artifact -name '*.ko' | head -n 30
-          fi
+          find prev_artifact -maxdepth 3 -name 'Image*' -o -name '*.img'
 
-      - name: Compile x6831-mt6768.dtb and patch missing DTBO __symbols__
+      - name: Patch 9 mt_pmic_*_ldo_reg labels in source DTSI & compile DTB cleanly
         run: |
           set -e
           MOD_DIR="$PWD/kernel_device_modules-6.6"
@@ -83,10 +78,40 @@ jobs:
             exit 1
           }
 
+          # Add missing mt_pmic_*_ldo_reg labels directly to source DTSI (NO lossy dtb->dts roundtrip!)
+          python3 - << 'PYEOF'
+          import os, re
+
+          dts_dir = "kernel_device_modules-6.6/arch/arm64/boot/dts/mediatek"
+          wanted = [
+              "vcama1", "vcama2", "vcamd", "vcamio",
+              "vio18", "vio28", "vldo28", "vsim1", "vsim2",
+          ]
+          candidates = [
+              os.path.join(dts_dir, fn)
+              for fn in sorted(os.listdir(dts_dir))
+              if fn.endswith((".dts", ".dtsi")) and ("mt6358" in fn or "mt6768" in fn or "x6831" in fn)
+          ]
+          for path in candidates:
+              txt = open(path, "r", errors="ignore").read()
+              orig = txt
+              for name in wanted:
+                  label = f"mt_pmic_{name}_ldo_reg"
+                  if re.search(rf'\b{re.escape(label)}\s*:', txt):
+                      continue
+                  pat = rf'(^|\n)([ \t]*)(ldo_{re.escape(name)}\s*\{{)'
+                  m = re.search(pat, txt)
+                  if m:
+                      txt = re.sub(pat, rf'\1\2{label}: \3', txt, count=1)
+                      print(f"LABELED in {os.path.basename(path)}: {label}: ldo_{name}")
+              if txt != orig:
+                  with open(path, "w") as f:
+                      f.write(txt)
+          PYEOF
+
           cat > "$DTS_DIR/x6831-mt6768.dts" << 'EOF'
           #include "mt6768.dts"
           #include "x6831-mt6768-full.dtsi"
-
           &chosen {
               bootargs = "console=tty0 root=/dev/ram";
           };
@@ -106,101 +131,38 @@ jobs:
             -@ \
             -Wno-unit_address_vs_reg \
             -Wno-avoid_unnecessary_addr_size \
-            -o "$OUT/x6831-mt6768.raw.dtb" \
+            -o "$OUT/x6831-mt6768.dtb" \
             "$OUT/x6831-mt6768.pp.dts"
 
-          dtc -I dtb -O dts -o "$OUT/x6831-mt6768.decompiled.dts" "$OUT/x6831-mt6768.raw.dtb" 2>/dev/null
+          echo "=== Verified /chosen bootargs ==="
+          dtc -I dtb -O dts "$OUT/x6831-mt6768.dtb" 2>/dev/null | grep -A 3 "chosen {"
 
+          echo "=== Audit ALL 50 stock dtbo_0.dts __fixups__ symbols ==="
+          dtc -I dtb -O dts "$OUT/x6831-mt6768.dtb" 2>/dev/null > "$OUT/check.dts"
           python3 - << 'PYEOF'
           import re
-
-          dts_path = "out/dts/x6831-mt6768.decompiled.dts"
-          out_path = "out/dts/x6831-mt6768.patched.dts"
-          txt = open(dts_path, "r", errors="ignore").read()
-
-          # Map regulator-name -> full DT node path
-          stack = []
-          reg_paths = {}
-          node_paths = []
-          for line in txt.splitlines():
-              s = line.strip()
-              m_open = re.match(r'^([a-zA-Z0-9_,@.-]+)\s*\{$', s)
-              if m_open:
-                  name = m_open.group(1)
-                  if name == "/":
-                      stack = [""]
-                  else:
-                      stack.append(name)
-                  full = "/".join(stack) or "/"
-                  node_paths.append(full)
-                  continue
-              if s == "};":
-                  if stack:
-                      stack.pop()
-                  continue
-              m_reg = re.match(r'^regulator-name\s*=\s*"([^"]+)";', s)
-              if m_reg:
-                  full = "/".join(stack) or "/"
-                  reg_paths[m_reg.group(1)] = full
-
-          wanted_ldo = {
-              "mt_pmic_vio28_ldo_reg": ["vio28", "ldo_vio28"],
-              "mt_pmic_vio18_ldo_reg": ["vio18", "ldo_vio18"],
-              "mt_pmic_vcama1_ldo_reg": ["vcama1", "ldo_vcama1"],
-              "mt_pmic_vcama2_ldo_reg": ["vcama2", "ldo_vcama2"],
-              "mt_pmic_vsim1_ldo_reg": ["vsim1", "ldo_vsim1"],
-              "mt_pmic_vsim2_ldo_reg": ["vsim2", "ldo_vsim2"],
-              "mt_pmic_vcamd_ldo_reg": ["vcamd", "ldo_vcamd"],
-              "mt_pmic_vcamio_ldo_reg": ["vcamio", "ldo_vcamio"],
-              "mt_pmic_vldo28_ldo_reg": ["vldo28", "ldo_vldo28"],
-          }
-
-          sym_m = re.search(r'(\t__symbols__\s*\{)(.*?)(\n\t\};)', txt, re.S)
-          if not sym_m:
-              raise RuntimeError("__symbols__ node missing from compiled DTB")
-
-          existing_syms = sym_m.group(2)
-          add_lines = []
-          for sym_name, candidates in wanted_ldo.items():
-              if re.search(rf'\b{re.escape(sym_name)}\s*=', existing_syms):
-                  print(f"OK (exists): {sym_name}")
-                  continue
-              target = None
-              for c in candidates:
-                  if c in reg_paths:
-                      target = reg_paths[c]
-                      break
-              if not target:
-                  for np in node_paths:
-                      tail = np.rsplit("/", 1)[-1]
-                      if tail in candidates:
-                          target = np
-                          break
-              if target:
-                  add_lines.append(f'\t\t{sym_name} = "{target}";')
-                  print(f"PATCHED: {sym_name} -> {target}")
-              else:
-                  print(f"WARN (node not found): {sym_name}")
-
-          if add_lines:
-              new_syms = existing_syms + "\n" + "\n".join(add_lines)
-              txt = txt[:sym_m.start(2)] + new_syms + txt[sym_m.end(2):]
-
-          with open(out_path, "w") as f:
-              f.write(txt)
-          print(f"Wrote {out_path} (+{len(add_lines)} PMIC symbols)")
+          txt = open("out/dts/check.dts", "r", errors="ignore").read()
+          m = re.search(r'__symbols__\s*\{(.*?)\n\t\};', txt, re.S)
+          syms = set(re.findall(r'^\s*([a-zA-Z0-9_]+)\s*=', m.group(1), re.M)) if m else set()
+          required = [
+              "accdet", "afe", "auxadc", "camera_af_hw_node", "chosen", "consys",
+              "dsi_te", "gpio", "gpio_usage_mapping",
+              "i2c0", "i2c1", "i2c2", "i2c3", "i2c4", "i2c5", "i2c6", "i2c7", "i2c8",
+              "irq_nfc", "irtx_pwm", "kd_camera_hw1", "keypad", "main_pmic",
+              "md1_sim1_hot_plug_eint", "md1_sim2_hot_plug_eint", "md_auxadc",
+              "mrdump_ext_rst", "msdc1_ins",
+              "mt_pmic_vcama1_ldo_reg", "mt_pmic_vcama2_ldo_reg", "mt_pmic_vcamd_ldo_reg",
+              "mt_pmic_vcamio_ldo_reg", "mt_pmic_vio18_ldo_reg", "mt_pmic_vio28_ldo_reg",
+              "mt_pmic_vldo28_ldo_reg", "mt_pmic_vsim1_ldo_reg", "mt_pmic_vsim2_ldo_reg",
+              "mtkfb", "ocp81375", "odm", "pio", "pmic_clock_buffer_ctrl",
+              "reserved_memory", "smart_pa", "spi0", "spi2", "spi5",
+              "subpmic_pmu_eint", "tcpc_pd", "touch",
+          ]
+          present = [s for s in required if s in syms]
+          missing = [s for s in required if s not in syms]
+          print(f"PRESENT ({len(present)}/{len(required)}): {', '.join(present)}")
+          print(f"MISSING ({len(missing)}/{len(required)}): {', '.join(missing)}")
           PYEOF
-
-          dtc -I dts -O dtb \
-            -Wno-unit_address_vs_reg \
-            -Wno-avoid_unnecessary_addr_size \
-            -o "$OUT/x6831-mt6768.dtb" \
-            "$OUT/x6831-mt6768.patched.dts"
-
-          echo "=== Verified /chosen bootargs in final DTB ==="
-          dtc -I dtb -O dts "$OUT/x6831-mt6768.dtb" 2>/dev/null | grep -A 3 "chosen {"
-          echo "=== Verified mt_pmic_* symbols in final DTB ==="
-          dtc -I dtb -O dts "$OUT/x6831-mt6768.dtb" 2>/dev/null | grep "mt_pmic_" | head -n 20
           ls -lh "$OUT/x6831-mt6768.dtb"
 
       - name: Strip essential .ko modules, wrap DT table, inject into ramdisk, and pack Header v2
@@ -231,9 +193,9 @@ jobs:
               cp "$SRC" "staged_ko/$ko"
               llvm-strip --strip-debug "staged_ko/$ko" || true
               echo "$ko" >> staged_ko/modules.load
-              echo "Staged $(du -h "staged_ko/$ko" | cut -f1)  $ko"
+              echo "STAGED $(du -h "staged_ko/$ko" | cut -f1)  $ko"
             else
-              echo "WARN: $ko not found in artifact, skipping"
+              echo "WARN: $ko not found in prev_artifact, skipping"
             fi
           done
 
@@ -243,15 +205,15 @@ jobs:
           MAX_BOOT_SIZE = 33554432  # 32.00 MiB
           PAGESIZE = 2048
           BASE = 0x40000000
-          KERNEL_ADDR = BASE + 0x00080000    # 0x40080000
-          RAMDISK_ADDR = BASE + 0x07c80000   # 0x47c80000
+          KERNEL_ADDR = BASE + 0x00080000   # 0x40080000
+          RAMDISK_ADDR = BASE + 0x07c80000  # 0x47c80000
           SECOND_ADDR = 0x00000000
-          TAGS_ADDR = BASE + 0x0bc80000      # 0x4bc80000
-          DTB_ADDR = BASE + 0x0bc80000       # 0x4bc80000
-          OS_VERSION = 0x18000186            # 12.0.0 / 2024-06
+          TAGS_ADDR = BASE + 0x0bc80000     # 0x4bc80000
+          DTB_ADDR = BASE + 0x0bc80000      # 0x4bc80000
+          OS_VERSION = 0x18000186           # 12.0.0 / 2024-06
           HEADER_SIZE = 1660
-          BOARD = b""                        # Empty for minimal LK cmdline diagnostic
-          CMDLINE = b""                      # Empty for minimal LK cmdline diagnostic
+          BOARD = b""
+          CMDLINE = b""
           BUILD_NUM = os.environ.get("BUILD_NUM", "0")
 
           def pad(b, page=PAGESIZE):
@@ -261,24 +223,16 @@ jobs:
           def wrap_dt_table(fdt_bytes):
               dt_size = len(fdt_bytes)
               total_size = 64 + dt_size
-              hdr = struct.pack(
-                  ">8I",
-                  0xD7B7AB1E,  # DT Table magic
-                  total_size,
-                  32,          # header_size
-                  32,          # dt_entry_size
-                  1,           # dt_entry_count
-                  32,          # dt_entries_offset
-                  PAGESIZE,
-                  0,           # version
-              )
+              hdr = struct.pack(">8I", 0xD7B7AB1E, total_size, 32, 32, 1, 32, PAGESIZE, 0)
               entry = struct.pack(">8I", dt_size, 64, 0, 0, 0, 0, 0, 0)
               return hdr + entry + fdt_bytes
 
           def find_kernel_bytes(root_dir):
               for dp, _, fns in os.walk(root_dir):
                   if "Image.gz" in fns:
-                      return open(os.path.join(dp, "Image.gz"), "rb").read()
+                      data = open(os.path.join(dp, "Image.gz"), "rb").read()
+                      print(f"Using Image.gz ({len(data)} bytes) from {dp}")
+                      return data
               for dp, _, fns in os.walk(root_dir):
                   for fn in fns:
                       if fn.endswith(".img"):
@@ -287,13 +241,7 @@ jobs:
                               ksize, _, _, _, _, _, _, psize = struct.unpack("<8I", raw[8:40])
                               print(f"Extracted kernel ({ksize} bytes) from {fn}")
                               return raw[psize:psize + ksize]
-              for dp, _, fns in os.walk(root_dir):
-                  if "Image" in fns:
-                      img_bytes = open(os.path.join(dp, "Image"), "rb").read()
-                      gz = gzip.compress(img_bytes, compresslevel=9)
-                      print(f"Compressed raw Image {len(img_bytes)} -> {len(gz)} bytes")
-                      return gz
-              raise FileNotFoundError("No Image.gz, Image, or Android boot .img found in prev_artifact")
+              raise FileNotFoundError("No Image.gz or Android boot .img found in prev_artifact")
 
           def inject_modules_and_recompress(gz_path, staged_dir):
               raw = gzip.open(gz_path, "rb").read()
@@ -321,6 +269,7 @@ jobs:
                       f.write("on init\n")
                       for ko in load_lines:
                           f.write(f"    insmod /lib/modules/{ko}\n")
+
                   for rc_cand in ["init.recovery.mt6768.rc", "init.rc"]:
                       cand_path = os.path.join(tmp, rc_cand)
                       if os.path.exists(cand_path):
@@ -366,7 +315,6 @@ jobs:
               hdr += struct.pack("<I", len(dtb_bytes))
               hdr += struct.pack("<Q", DTB_ADDR)
               assert len(hdr) == HEADER_SIZE
-
               img = pad(bytes(hdr)) + pad(kernel_bytes) + pad(ramdisk_bytes) + pad(dtb_bytes)
               assert len(img) <= MAX_BOOT_SIZE, f"{out_path} too large: {len(img)} > {MAX_BOOT_SIZE}"
               with open(out_path, "wb") as f:
@@ -376,14 +324,18 @@ jobs:
           kernel = find_kernel_bytes("prev_artifact")
           fdt = open("out/dts/x6831-mt6768.dtb", "rb").read()
           dtb_table = wrap_dt_table(fdt)
-          print(f"Wrapped FDT ({len(fdt)} bytes) into Android DT Table ({len(dtb_table)} bytes, magic=0x{struct.unpack('>I', dtb_table[:4])[0]:08x})")
+          print(f"Wrapped FDT ({len(fdt)} bytes) -> DT Table ({len(dtb_table)} bytes)")
 
           bases = [
               ("boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-b{BUILD_NUM}.img"),
               ("twrp_base.img.gz", f"pkg/images/boot-kalashnikov-twrp-b{BUILD_NUM}.img"),
           ]
           for base_name, out_path in bases:
-              matches = [os.path.join(dp, base_name) for dp, _, fns in os.walk("kernel_device_modules-6.6") if base_name in fns]
+              matches = [
+                  os.path.join(dp, base_name)
+                  for dp, _, fns in os.walk("kernel_device_modules-6.6")
+                  if base_name in fns
+              ]
               if not matches:
                   print(f"WARN: {base_name} not found, skipping")
                   continue
@@ -394,22 +346,21 @@ jobs:
       - name: Generate Release Notes & CHANGELOG
         env:
           BUILD_NUM: ${{ github.run_number }}
-          STAGE5_RUN_ID: ${{ inputs.artifact_run_id }}
+          SRC_RUN_ID: ${{ inputs.artifact_run_id }}
         run: |
           cat > pkg/RELEASE_NOTES.md << EOF
           # Kalashnikov 6.6 Pre-Boot Stage 6 (b${BUILD_NUM})
 
-          ## Bug Analysis (from R6.4 & R6.402 logs)
-          - **Verified Fixed:** LK \`mt_boot.c:538\` ASSERT (\`dtb_kernel_addr\`) is gone with \`TAGS_ADDR = 0x4bc80000\`, and Android DT Table header (\`0xd7b7ab1e\`) parses cleanly.
-          - **New Root Cause Found:** \`ufdt_apply_overlay()\` failed on **both** normal and recovery boots because \`mt_pmic_vsim1_ldo_reg\` was missing from the 6.6 DTB \`__symbols__\` table.
-          - **Open Blocker:** \`panic (caller 0x4c426933): [ERROR] CMDLINE overflow\` still fires right after \`[Efuse] hw sbc is enable\` (preceded by \`[OTA DISABLE FEC]add fec cloud flag to cmdline failed\`) on both \`load boot image\` and \`load recovery image\`.
-          - **Module Packaging Gap:** Stage 5 artifact lookup returned \`0\` matched \`.ko\` files in run \`52889494921\`.
+          ## Bug Analysis (Verified from stock \`lk.img\` & R6.5 logs)
+          - **Exact LK \`g_cmdline\` limit:** \`0x800\` (2048 bytes, \`0x4c53560c..0x4c535e0c\`).
+          - **Progress in b5:** Clearing \`CMDLINE\` & \`BOARD\` passed \`caller 0x4c426933\` (\`androidboot.efuse=1\`), completed \`Part_WP\`, and hit \`caller 0x4c42af71\` (\`androidboot.atm=disabled\`).
+          - **DTBO Overlay Failure:** \`ufdt_apply_overlay()\` still failed on missing \`mt_pmic_vsim1_ldo_reg\`; prior decompile/recompile roundtrip introduced \`/__symbols__:gpio\` warnings.
+          - **Missing \`.ko\` in Stage 5 Artifact:** Run \`52882769556\` only contained \`tui-common.ko\`.
 
           ## Fixes in b${BUILD_NUM}
-          - Added automatic \`__symbols__\` patcher mapping \`regulator-name\` nodes (\`vsim1\`, \`vsim2\`, \`vio28\`, \`vio18\`, \`vcama1\`, \`vcama2\`, \`vcamd\`, \`vcamio\`, \`vldo28\`) to stock \`dtbo_0.dts\` \`mt_pmic_*_ldo_reg\` symbol names.
-          - Set Header v2 \`CMDLINE = b""\` and \`BOARD = b""\` to free 36 extra bytes in LK's cmdline buffer during diagnosis.
-          - Added full \`prev_artifact\` file / \`.ko\` listing step to diagnose missing kernel modules.
-          - Reuses Stage 5 artifact from run \`${STAGE5_RUN_ID}\`.
+          - Switched source artifact to Stage 4 (\`${SRC_RUN_ID}\` / \`mtk-6.6-stage4\`) containing 745 \`.ko\` modules (\`dist/ko/*.ko\`).
+          - Patched 9 \`mt_pmic_*_ldo_reg\` labels directly in source DTSI before \`clang -E\` + \`dtc -@\` (no lossy dtb->dts roundtrip).
+          - Added full audit of all 50 stock \`dtbo_0.dts\` \`__fixups__\` symbols.
 
           ## Safety Notes
           - Back up working \`boot_a.img\` before flashing.
