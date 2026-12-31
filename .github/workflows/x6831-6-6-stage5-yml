@@ -1,0 +1,220 @@
+name: x6831-6.6-stage5
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-x6831-66:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out device modules repo
+        uses: actions/checkout@v4
+        with:
+          path: kernel_device_modules-6.6
+
+      - name: Install build dependencies
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl device-tree-compiler \
+            flex gcc-aarch64-linux-gnu git kmod libelf-dev libncurses-dev \
+            libssl-dev lz4 python3 rsync xz-utils zip zstd clang lld llvm
+
+      - name: Clone common-android15-6.6 GKI tree
+        run: |
+          set -e
+          git clone --depth=1 -b android15-6.6 \
+            https://android.googlesource.com/kernel/common common-6.6
+
+      - name: Prepare device modules patches for 6.6 build
+        run: |
+          set -e
+          MOD_DIR="$PWD/kernel_device_modules-6.6"
+          # Strip -Werror across device modules Kbuild/Makefiles
+          find "$MOD_DIR" \( -name "Kbuild" -o -name "Makefile" \) -type f \
+            -exec sed -i 's/-Werror\b//g' {} +
+          # Remove unsupported cross_sched module from build
+          if [ -f "$MOD_DIR/drivers/misc/mediatek/Makefile" ]; then
+            sed -i '/cross_sched/d' "$MOD_DIR/drivers/misc/mediatek/Makefile"
+          fi
+
+      - name: Configure and build Image + device modules
+        run: |
+          set -e
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export LLVM=1
+          export LLVM_IAS=1
+          OUT="$PWD/out"
+          MOD_DIR="$PWD/kernel_device_modules-6.6"
+          mkdir -p "$OUT"
+
+          cd common-6.6
+          make O="$OUT" gki_defconfig
+
+          # Integrate external MTK Kconfig (trailing slash required)
+          KCONFIG_EXT_PREFIX="$MOD_DIR/" make O="$OUT" olddefconfig
+
+          scripts/config --file "$OUT/.config" \
+            -d MODULE_SIG_ALL \
+            -d MODULE_SIG_FORCE \
+            --set-str MODULE_SIG_KEY "" \
+            -e RD_XZ \
+            -m CHARGER_RT9471 \
+            -m MTK_CHARGER \
+            -m MTK_PUMP_EXPRESS_50_SUPPORT \
+            -m MTK_PUMP_EXPRESS_50_PLUS_SUPPORT \
+            -m CHARGER_RT9759 \
+            -m BATTERY_MT6358 \
+            -m MTK_CHARGER_TYPE_DETECT \
+            -m MTK_CHARGER_THERMAL \
+            -m TCPC_CLASS \
+            -m TCPC_RT1711H
+
+          KCONFIG_EXT_PREFIX="$MOD_DIR/" make O="$OUT" olddefconfig
+
+          # Build GKI Image + modules first (generates Module.symvers)
+          make O="$OUT" -j"$(nproc)" Image modules
+
+          # Build external MTK device modules using relative M= path
+          set +e
+          make O="$OUT" -j"$(nproc)" M="../kernel_device_modules-6.6" modules
+          MOD_RC=$?
+          set -e
+          echo "Modules build exit code: $MOD_RC"
+          KO_COUNT=$(find "$MOD_DIR" -name "*.ko" | wc -l)
+          echo "Built .ko count: $KO_COUNT"
+          test "$KO_COUNT" -gt 0
+
+      - name: Compile x6831-mt6768.dtb (full DTSI)
+        run: |
+          set -e
+          MOD_DIR="$PWD/kernel_device_modules-6.6"
+          DTS_DIR="$MOD_DIR/arch/arm64/boot/dts/mediatek"
+          OUT="$PWD/out"
+          mkdir -p "$OUT/dts"
+
+          test -f "$DTS_DIR/x6831-mt6768-full.dtsi" || {
+            echo "ERROR: Missing $DTS_DIR/x6831-mt6768-full.dtsi"
+            exit 1
+          }
+
+          cat > "$DTS_DIR/x6831-mt6768.dts" << 'EOF'
+          #include "mt6768.dts"
+          #include "x6831-mt6768-full.dtsi"
+          EOF
+
+          clang -E -nostdinc \
+            -I"$DTS_DIR" \
+            -I"$MOD_DIR/include" \
+            -I"$PWD/common-6.6/include" \
+            -I"$PWD/common-6.6/arch/arm64/boot/dts" \
+            -undef -D__DTS__ -x assembler-with-cpp \
+            "$DTS_DIR/x6831-mt6768.dts" \
+            -o "$OUT/dts/x6831-mt6768.pp.dts"
+
+          dtc -I dts -O dtb \
+            -@ \
+            -Wno-unit_address_vs_reg \
+            -Wno-avoid_unnecessary_addr_size \
+            -o "$OUT/dts/x6831-mt6768.dtb" \
+            "$OUT/dts/x6831-mt6768.pp.dts"
+
+          ls -lh "$OUT/dts/x6831-mt6768.dtb"
+
+      - name: Pack Header v2 boot images (OrangeFox & TWRP)
+        run: |
+          set -e
+          MOD_DIR="$PWD/kernel_device_modules-6.6"
+          OUT="$PWD/out"
+          PKG="$PWD/pkg"
+          mkdir -p "$PKG/modules" "$PKG/images"
+
+          # Collect Image.gz and DTB
+          gzip -9 -c "$OUT/arch/arm64/boot/Image" > "$OUT/Image.gz"
+          cp "$OUT/dts/x6831-mt6768.dtb" "$PKG/images/x6831-mt6768.dtb"
+          find "$MOD_DIR" -name "*.ko" -exec cp {} "$PKG/modules/" \;
+
+          python3 - << 'PYEOF'
+          import gzip, os, struct
+
+          MAX_BOOT_SIZE = 33554432  # 32.00 MiB
+          PAGESIZE = 2048
+          BASE = 0x40000000
+          KERNEL_ADDR = BASE + 0x00080000
+          RAMDISK_ADDR = BASE + 0x07c80000
+          SECOND_ADDR = 0x00000000
+          TAGS_ADDR = BASE + 0x00000100
+          DTB_ADDR = BASE + 0x0bc80000
+          OS_VERSION = 0x18000186  # 12.0.0 / 2024-06
+          HEADER_SIZE = 1660
+          BOARD = b"CY-X6831-V7520"
+          CMDLINE = b"bootopt=64S3,32N2,64N2 buildvariant=user"
+
+          def pad(b, page=PAGESIZE):
+              rem = len(b) % page
+              return b + (b"\x00" * (page - rem) if rem else b"")
+
+          def extract_ramdisk(gz_path):
+              raw = gzip.open(gz_path, "rb").read()
+              assert raw[:8] == b"ANDROID!", f"Bad magic in {gz_path}"
+              ksize, _, rsize, _, ssize, _, _, psize = struct.unpack("<8I", raw[8:40])
+              kpages = (ksize + psize - 1) // psize
+              roff = psize + kpages * psize
+              return raw[roff:roff + rsize]
+
+          def pack_v2(kernel_bytes, ramdisk_bytes, dtb_bytes, out_path):
+              hdr = bytearray()
+              hdr += b"ANDROID!"
+              hdr += struct.pack(
+                  "<10I",
+                  len(kernel_bytes), KERNEL_ADDR,
+                  len(ramdisk_bytes), RAMDISK_ADDR,
+                  0, SECOND_ADDR,
+                  TAGS_ADDR, PAGESIZE,
+                  2, OS_VERSION,
+              )
+              hdr += BOARD.ljust(16, b"\x00")[:16]
+              hdr += CMDLINE.ljust(512, b"\x00")[:512]
+              hdr += b"\x00" * 32  # id
+              hdr += b"\x00" * 1024  # extra_cmdline
+              hdr += struct.pack("<I", 0)  # recovery_dtbo_size
+              hdr += struct.pack("<Q", 0)  # recovery_dtbo_offset
+              hdr += struct.pack("<I", HEADER_SIZE)
+              hdr += struct.pack("<I", len(dtb_bytes))
+              hdr += struct.pack("<Q", DTB_ADDR)
+              assert len(hdr) == HEADER_SIZE, f"hdr size {len(hdr)}"
+
+              img = pad(bytes(hdr)) + pad(kernel_bytes) + pad(ramdisk_bytes) + pad(dtb_bytes)
+              assert len(img) <= MAX_BOOT_SIZE, f"{out_path} too large: {len(img)} > {MAX_BOOT_SIZE}"
+              with open(out_path, "wb") as f:
+                  f.write(img)
+              print(f"Packed {os.path.basename(out_path)}: kernel={len(kernel_bytes)} ramdisk={len(ramdisk_bytes)} dtb={len(dtb_bytes)} total={len(img)} bytes ({len(img)/1048576:.2f} MiB)")
+
+          kernel = open("out/Image.gz", "rb").read()
+          dtb = open("out/dts/x6831-mt6768.dtb", "rb").read()
+
+          for label, gz_path, out_name in [
+              ("OrangeFox", "kernel_device_modules-6.6/.github/boot_base.img.gz", "pkg/images/boot-x6831-6.6-ofox.img"),
+              ("TWRP", "kernel_device_modules-6.6/.github/twrp_base.img.gz", "pkg/images/boot-x6831-6.6-twrp.img"),
+          ]:
+              if os.path.exists(gz_path):
+                  rd = extract_ramdisk(gz_path)
+                  pack_v2(kernel, rd, dtb, out_name)
+              else:
+                  print(f"SKIP {label}: {gz_path} not found")
+          PYEOF
+
+      - name: Upload Stage 5 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mtk-6.6-stage5
+          path: |
+            pkg/images/
+            pkg/modules/
+            out/dts/x6831-mt6768.dtb
+          retention-days: 14
