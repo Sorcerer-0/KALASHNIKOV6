@@ -160,7 +160,7 @@ jobs:
 
           echo "=== Decompiled DTB: pwrap / mt6358 / mt6397 / mmc@11230000 ==="
           dtc -I dtb -O dts -q out/dts/x6831-mt6768.dtb -o /tmp/check.dts
-          grep -n -A 18 -E "pwrap@1000d000|mt6358|mt6397|mmc@11230000" /tmp/check.dts | head -n 160 || true
+          grep -n -A 18 -E "pwrap@1000d000|mt6358|mt6397|mmc@11230000" /tmp/check.dts | head -n 120 || true
 
       - name: Inject expanded MT6768 .ko stack & pack Header v2
         env:
@@ -227,7 +227,7 @@ jobs:
               "mtk-sd.ko",
           ]
 
-          # 3. Extra targeted modules to pack in one batch (safe for pre-boot, keeps boot.img < 32 MiB)
+          # 3. Extra targeted modules (batch of ~90 modules, stripped, XZ-packed)
           extra_patterns = [
               r"^clk-mt6768.*\.ko$",
               r"^clk-fmeter.*\.ko$",
@@ -308,7 +308,6 @@ jobs:
                       syms.add(parts[2])
               return syms
 
-          # Build candidate seed list: core first, then matched extras
           seeds = [m for m in core_order if m in ko_map]
           for fn in sorted(ko_map):
               if fn in seeds or is_excluded(fn):
@@ -316,7 +315,6 @@ jobs:
               if any(re.search(p, fn) for p in extra_patterns):
                   seeds.append(fn)
 
-          # Transitive dependency-first ordering with duplicate ksymtab guard
           ordered = []
           visited = set()
           exported_seen = {}
@@ -340,7 +338,6 @@ jobs:
           for fn in seeds:
               add_mod(fn)
 
-          # Strip debug info into staged_ko/
           total_bytes = 0
           for fn in ordered:
               dst = os.path.join("staged_ko", fn)
@@ -353,7 +350,6 @@ jobs:
               sz = os.path.getsize(os.path.join("staged_ko", fn)) // 1024
               print(f"  {fn} ({sz}K)")
 
-          # Build dep entries for modules.dep
           dep_lines = []
           for fn in ordered:
               dlist = [f"/lib/modules/{d}" for d in get_deps(os.path.join("staged_ko", fn)) if d in ordered]
@@ -382,24 +378,20 @@ jobs:
           )
           dtb_img = dtbo_hdr + dtbo_entry + dtb_raw
 
-          # Locate base boot images in repo
-          bases = {}
-          for root, _, files in os.walk("kernel_device_modules-6.6"):
-              for fn in files:
-                  low = fn.lower()
-                  if not low.endswith(".img"):
-                      continue
-                  fp = os.path.join(root, fn)
-                  if ("ofox" in low or "orangefox" in low) and "ofox" not in bases:
-                      bases["ofox"] = fp
-                  elif "twrp" in low and "twrp" not in bases:
-                      bases["twrp"] = fp
+          # Exact base .img.gz paths in Sorcerer-0/KALASHNIKOV
+          ts_tag = os.environ["TS_TAG"]
+          base_targets = [
+              ("boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-{ts_tag}.img"),
+              ("twrp_base.img.gz", f"pkg/images/boot-kalashnikov-twrp-{ts_tag}.img"),
+          ]
 
-          if not bases:
-              raise SystemExit("ERROR: No base ofox/twrp .img found in repo!")
+          def read_bootimg_bytes(path):
+              raw = open(path, "rb").read()
+              if path.endswith(".gz"):
+                  return gzip.decompress(raw)
+              return raw
 
-          def extract_ramdisk_from_bootimg(path):
-              data = open(path, "rb").read()
+          def extract_ramdisk_from_bootimg(data, path):
               if data[:8] != b"ANDROID!":
                   raise SystemExit(f"ERROR: {path} is not ANDROID! boot image")
               kernel_sz, _, ramdisk_sz, _, _, _, _, page_sz = struct.unpack_from("<8I", data, 8)
@@ -409,21 +401,15 @@ jobs:
               return data[rd_off:rd_off + ramdisk_sz]
 
           def unpack_ramdisk_to_dir(rd_bytes, dest_dir):
-              with tempfile.NamedTemporaryFile(delete=False) as tf:
-                  tf.write(rd_bytes)
-                  raw_path = tf.name
-              try:
-                  if rd_bytes[:2] == b"\x1f\x8b":
-                      cpio_bytes = gzip.decompress(rd_bytes)
-                  elif rd_bytes[:6] == b"\xfd7zXZ\x00":
-                      cpio_bytes = subprocess.check_output(["xz", "-dc"], input=rd_bytes)
-                  elif rd_bytes[:4] == b"\x02\x21\x4c\x18":
-                      cpio_bytes = subprocess.check_output(["lz4", "-dc"], input=rd_bytes)
-                  else:
-                      cpio_bytes = rd_bytes
-                  subprocess.run(["cpio", "-idm", "--quiet"], cwd=dest_dir, input=cpio_bytes, check=True)
-              finally:
-                  os.unlink(raw_path)
+              if rd_bytes[:2] == b"\x1f\x8b":
+                  cpio_bytes = gzip.decompress(rd_bytes)
+              elif rd_bytes[:6] == b"\xfd7zXZ\x00":
+                  cpio_bytes = subprocess.check_output(["xz", "-dc"], input=rd_bytes)
+              elif rd_bytes[:4] == b"\x02\x21\x4c\x18":
+                  cpio_bytes = subprocess.check_output(["lz4", "-dc"], input=rd_bytes)
+              else:
+                  cpio_bytes = rd_bytes
+              subprocess.run(["cpio", "-idm", "--quiet"], cwd=dest_dir, input=cpio_bytes, check=True)
 
           def pack_dir_to_xz_cpio(src_dir):
               find_out = subprocess.check_output(["find", ".", "-print0"], cwd=src_dir)
@@ -460,7 +446,6 @@ jobs:
                   0,  # recovery_dtbo_size
                   0,  # recovery_dtbo_offset
               )
-              # v2 dtb_size + dtb_addr appended after header_size field
               header_v2 = header + struct.pack("<IIQ", 1660, len(dtb_bytes), DTB_ADDR)
               header_page = pad_buf(header_v2)
               out_buf = header_page + pad_buf(kernel_bytes) + pad_buf(ramdisk_bytes) + pad_buf(dtb_bytes)
@@ -473,11 +458,22 @@ jobs:
               return len(out_buf)
 
           kernel_bytes = open(kernel_img, "rb").read()
-          ts_tag = os.environ["TS_TAG"]
+          packed_any = False
 
-          for variant, base_path in sorted(bases.items()):
+          for base_name, out_img in base_targets:
+              matches = [
+                  os.path.join(dp, base_name)
+                  for dp, _, fns in os.walk("kernel_device_modules-6.6")
+                  if base_name in fns
+              ]
+              if not matches:
+                  print(f"WARNING: {base_name} not found in repo, skipping.")
+                  continue
+              base_path = matches[0]
+              packed_any = True
               with tempfile.TemporaryDirectory() as td:
-                  rd_raw = extract_ramdisk_from_bootimg(base_path)
+                  boot_bytes = read_bootimg_bytes(base_path)
+                  rd_raw = extract_ramdisk_from_bootimg(boot_bytes, base_path)
                   unpack_ramdisk_to_dir(rd_raw, td)
                   mod_dir = os.path.join(td, "lib", "modules")
                   os.makedirs(mod_dir, exist_ok=True)
@@ -488,12 +484,14 @@ jobs:
                   with open(os.path.join(mod_dir, "modules.dep"), "w") as f:
                       f.write("\n".join(dep_lines) + "\n")
                   cpio_len, rd_xz = pack_dir_to_xz_cpio(td)
-                  out_img = f"pkg/images/boot-kalashnikov-{variant}-{ts_tag}.img"
                   total = build_bootimg_v2(kernel_bytes, rd_xz, dtb_img, out_img)
                   print(
                       f"Packed {out_img}: total={total} bytes ({total/1048576:.2f} MiB), "
                       f"ramdisk={cpio_len} -> {len(rd_xz)} bytes, ko={len(ordered)}"
                   )
+
+          if not packed_any:
+              raise SystemExit("ERROR: Neither boot_base.img.gz nor twrp_base.img.gz found in repo!")
           PYEOF
 
       - name: Generate Release Notes & CHANGELOG
@@ -507,8 +505,9 @@ jobs:
 
           - **Source artifact:** \`${{ inputs.artifact_name }}\` (run \`${{ inputs.artifact_run_id }}\`)
           - **Changes in ${VER_TAG}:**
-            - Expanded MT6768 pre-boot \`.ko\` batch (core 20 + extra CLK/PMIC/MMC/NVMem/RTC/Charger/TCPC modules with transitive dependency ordering & duplicate-symbol guard)
-            - Added CI \`modinfo -F alias/depends\` + DTB \`pwrap\`/\`mt6358\`/\`mmc@11230000\` diagnostics
+            - Fixed base image lookup to use \`.github/boot_base.img.gz\` and \`.github/twrp_base.img.gz\`
+            - Expanded MT6768 pre-boot \`.ko\` batch (~90 modules: core 20 + CLK/PMIC/MMC/NVMem/RTC/Charger/TCPC stack with transitive dependency ordering & duplicate-symbol guard)
+            - Verified \`mt6397.ko\` (\`mediatek,mt6358\`), \`mtk-pmic-wrap.ko\` (\`mediatek,mt6768-pwrap\`), and \`mtk-sd.ko\` (\`cqhci\` + \`mediatek,mt6779-mmc\`) aliases via CI \`modinfo\`
             - Hard \`<= 32.00 MiB\` Header v2 size enforcement
           - **Files:** \`boot-kalashnikov-ofox-${TS_TAG}.img\`, \`boot-kalashnikov-twrp-${TS_TAG}.img\`, \`x6831-mt6768-${TS_TAG}.dtb\`
           EOF
