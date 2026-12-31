@@ -14,22 +14,28 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Download ts9-v1 artifact and search for phy modules
+      - name: Check both ts9-v1 (52909594712) and v65-stage7 (52995697036) artifacts
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          mkdir -p work/ts9
+          mkdir -p work/ts9 work/v65
+
+          echo "=== Downloading 52909594712 (kalashnikov-kv66-ts9-v1) ==="
           gh run download 52909594712 --repo "${REPO}" -n kalashnikov-kv66-ts9-v1 --dir work/ts9
-
-          echo "=== Any *phy* or *usb* .ko files in work/ts9/ko ==="
           find work/ts9 -type f \( -iname "*phy*.ko" -o -iname "*nop*.ko" -o -iname "*musb*.ko" \) | sort || true
+          echo "--- modules_list.txt (ts9-v1) ---"
+          grep -inE "phy-generic|phy_generic|nop.usb|usb_phy_generic" work/ts9/modules_list.txt || echo "NONE"
 
-          echo "=== modules_list.txt matches for phy-generic / nop ==="
-          grep -inE "phy-generic|phy_generic|nop.usb|usb_phy_generic" work/ts9/modules_list.txt || echo "NONE in modules_list.txt"
+          echo "=== Downloading 52995697036 (kalashnikov-kv66-ts12-v65-stage7) ==="
+          gh run download 52995697036 --repo "${REPO}" -n kalashnikov-kv66-ts12-v65-stage7 --dir work/v65
+          echo "--- All .ko files in v65-stage7 ---"
+          find work/v65 -type f -name "*.ko" | sort || true
+          echo "--- modules_list.txt (v65-stage7) ---"
+          grep -inE "phy-generic|phy_generic|nop.usb|usb_phy_generic" work/v65/modules_list.txt || echo "NONE"
 
-      - name: Show Stage 7 collect step
+      - name: Show Stage 7 workflow
         run: |
           set -euo pipefail
           WF=$(ls .github/workflows/*Stage7* .github/workflows/*stage7* 2>/dev/null | head -n 1 || true)
