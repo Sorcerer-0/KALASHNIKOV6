@@ -20,7 +20,6 @@ permissions:
 
 env:
   TS_NUM: "12"
-  VER_OFFSET: "43" # keeps TS 12; next run increments v cleanly (never resets)
 
 jobs:
   pre-boot-pack:
@@ -33,16 +32,30 @@ jobs:
         with:
           path: kernel_device_modules-6.6
 
-      - name: Compute monotonic version
+      - name: Compute strict sequential version (+1 from latest release)
         id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          VER_NUM=$(( ${GITHUB_RUN_NUMBER} + ${VER_OFFSET} ))
+          set -e
+          MAX_V=$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 200 --json tagName \
+            | python3 -c '
+          import json, re, sys
+          tags = json.load(sys.stdin)
+          nums = []
+          for t in tags:
+              m = re.search(r"-v(\d+)$", t.get("tagName", ""))
+              if m:
+                  nums.append(int(m.group(1)))
+          print(max(nums) if nums else 0)
+          ')
+          VER_NUM=$(( MAX_V + 1 ))
           echo "ver_num=${VER_NUM}" >> "$GITHUB_OUTPUT"
           echo "ver_tag=v${VER_NUM}" >> "$GITHUB_OUTPUT"
           echo "ts_tag=ts${TS_NUM}-v${VER_NUM}" >> "$GITHUB_OUTPUT"
           echo "release_tag=kalashnikov-ts${TS_NUM}-v${VER_NUM}" >> "$GITHUB_OUTPUT"
           echo "release_name=Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (v${VER_NUM})" >> "$GITHUB_OUTPUT"
-          echo "Computed: Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (v${VER_NUM})"
+          echo "Latest release v=${MAX_V} -> Next: Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (v${VER_NUM})"
 
       - name: Install pack & strip tools
         run: |
@@ -174,7 +187,7 @@ jobs:
           TAGS_ADDR = BASE + 0x0bc80000     # 0x4bc80000
           DTB_ADDR = BASE + 0x0bc80000      # 0x4bc80000
           OS_VERSION = 0
-          CMDLINE = b"bootopt=64S3,32N2,64N2 enforcing=0 androidboot.selinux=permissive regulator_ignore_unused clk_ignore_unused pd_ignore_unused"
+          CMDLINE = b"bootopt=64S3,32N2,64N2 enforcing=0 androidboot.selinux=permissive clk_ignore_unused pd_ignore_unused"
           EXTRA_CMDLINE = b""
           NAME = b""
 
@@ -489,11 +502,11 @@ jobs:
           cat > pkg/RELEASE_NOTES.md << EOF
           # ${REL_NAME}
 
-          - **Milestone (R43):** Booted into **Android second stage \`init\`**, \`ueventd\`, **EXT4 logical partitions (\`dm-2\`..\`dm-5\`)**, \`adbd\`, and \`recovery\` service
           - **Source artifact:** \`${{ inputs.artifact_name }}\` (run \`${{ inputs.artifact_run_id }}\`)
-          - **Changes in ${VER_TAG} (keeping TS 12):**
-            - Added \`regulator_ignore_unused clk_ignore_unused pd_ignore_unused\` to \`CMDLINE\` to prevent \`vdram2\`/\`vgpu\`/\`vsram_gpu\` disabling at \`31.7s\`
-            - Added CI diagnostic listing all available USB/UDC/PHY, Display/DRM/Panel/Backlight, and Touch \`.ko\` modules in Stage 7 for the next step (ADB + Recovery UI)
+          - **Changes in ${VER_TAG} (TS 12):**
+            - Replaced manual \`VER_OFFSET\` with strict auto-sequential \`v\` numbering (\`max(existing releases) + 1\`)
+            - Removed invalid \`regulator_ignore_unused\` kernel param (kept \`clk_ignore_unused pd_ignore_unused enforcing=0 androidboot.selinux=permissive\`)
+            - Added CI diagnostic listing all USB/UDC/PHY, Display/DRM/Panel/Backlight, and Touch \`.ko\` modules available in Stage 7
           - **Files:** \`boot-kalashnikov-ofox-${TS_TAG}.img\`, \`boot-kalashnikov-twrp-${TS_TAG}.img\`, \`x6831-mt6768-${TS_TAG}.dtb\`
           EOF
 
