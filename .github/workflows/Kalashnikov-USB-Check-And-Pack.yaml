@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   pack-usb-fix:
@@ -42,10 +43,10 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cpio gzip lz4 xz-utils python3 curl unzip kmod
+          sudo apt-get install -y -qq cpio gzip lz4 xz-utils python3 curl unzip kmod file
           git clone --depth=1 https://android.googlesource.com/platform/system/tools/mkbootimg /tmp/mkbootimg
 
-      - name: Download v64 base image and ts9-v1 full module archive
+      - name: Download v64 base image and Stage 7 modules artifact (run 52909594712)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -55,45 +56,46 @@ jobs:
           gh release download kalashnikov-ts12-v64 --repo "${REPO}" --dir work/v64
           ls -lh work/v64
 
-          if gh release view kalashnikov-ts9-v1 --repo "${REPO}" >/dev/null 2>&1; then
-            gh release download kalashnikov-ts9-v1 --repo "${REPO}" --dir work/ts9
-            ls -lh work/ts9
-          else
-            echo "ERROR: kalashnikov-ts9-v1 release not found"
-            exit 1
-          fi
+          echo "=== Downloading artifact kalashnikov-kv66-ts9-v1 from run 52909594712 ==="
+          gh run download 52909594712 --repo "${REPO}" -n kalashnikov-kv66-ts9-v1 --dir work/ts9
+          ls -lh work/ts9
 
-      - name: Extract and verify phy-generic.ko
+      - name: Locate and verify phy-generic.ko
         run: |
           set -euo pipefail
-          PHY_KO=""
           mkdir -p work/mods
-          for f in work/ts9/*.tar* work/ts9/*.zip; do
-            [ -f "$f" ] || continue
-            echo "Checking archive: $f"
-            case "$f" in
-              *.zip)
-                unzip -l "$f" | grep -iE "phy.?generic|nop.?usb" || true
-                unzip -o -j "$f" "*phy-generic.ko" -d work/mods 2>/dev/null || true
-                unzip -o -j "$f" "*phy_generic.ko" -d work/mods 2>/dev/null || true
-                ;;
-              *.tar.gz|*.tgz)
-                tar -tzf "$f" | grep -iE "phy.?generic|nop.?usb" || true
-                tar -xzf "$f" -C work/mods --wildcards "*phy-generic.ko" 2>/dev/null || true
-                tar -xzf "$f" -C work/mods --wildcards "*phy_generic.ko" 2>/dev/null || true
-                ;;
-              *.tar.xz)
-                tar -tJf "$f" | grep -iE "phy.?generic|nop.?usb" || true
-                tar -xJf "$f" -C work/mods --wildcards "*phy-generic.ko" 2>/dev/null || true
-                tar -xJf "$f" -C work/mods --wildcards "*phy_generic.ko" 2>/dev/null || true
-                ;;
-            esac
-          done
 
-          PHY_KO=$(find work/mods -type f \( -name "phy-generic.ko" -o -name "phy_generic.ko" \) | head -n 1 || true)
+          # Check unpacked files first
+          PHY_KO=$(find work/ts9 -type f \( -name "phy-generic.ko" -o -name "phy_generic.ko" \) | head -n 1 || true)
+
+          # Also check any nested tar/zip archives inside the artifact
           if [ -z "${PHY_KO}" ]; then
-            echo "ERROR: phy-generic.ko not found inside kalashnikov-ts9-v1!"
-            echo "Note: It may be in GKI/ack modules or need Stage 7 rebuild after fixing panel-txd-ili7807s-vdo-90hz.c."
+            for f in $(find work/ts9 -type f \( -name "*.tar*" -o -name "*.zip" \)); do
+              echo "Checking nested archive: $f"
+              case "$f" in
+                *.zip)
+                  unzip -o -j "$f" "*phy-generic.ko" -d work/mods 2>/dev/null || true
+                  unzip -o -j "$f" "*phy_generic.ko" -d work/mods 2>/dev/null || true
+                  ;;
+                *.tar.gz|*.tgz)
+                  tar -xzf "$f" -C work/mods --wildcards "*phy-generic.ko" 2>/dev/null || true
+                  tar -xzf "$f" -C work/mods --wildcards "*phy_generic.ko" 2>/dev/null || true
+                  ;;
+                *.tar.xz)
+                  tar -xJf "$f" -C work/mods --wildcards "*phy-generic.ko" 2>/dev/null || true
+                  tar -xJf "$f" -C work/mods --wildcards "*phy_generic.ko" 2>/dev/null || true
+                  ;;
+              esac
+            done
+            PHY_KO=$(find work/mods -type f \( -name "phy-generic.ko" -o -name "phy_generic.ko" \) | head -n 1 || true)
+          fi
+
+          if [ -z "${PHY_KO}" ]; then
+            echo "=== Contents of work/ts9 ==="
+            find work/ts9 -maxdepth 3 -ls | head -n 60
+            echo "=== Any *phy* files in work/ts9 ==="
+            find work/ts9 -iname "*phy*" | head -n 40 || true
+            echo "ERROR: phy-generic.ko not found inside artifact kalashnikov-kv66-ts9-v1!"
             exit 1
           fi
 
@@ -104,12 +106,15 @@ jobs:
           echo "=== Exported usb_phy_generic symbols ==="
           nm work/phy-generic.ko | grep -E "usb_phy_generic_register|usb_phy_generic_unregister" || true
 
-      - name: Unpack v64, inject phy-generic.ko before musb_hdrc.ko on boot, and repack
+      - name: Unpack v64 ofox image, inject phy-generic.ko before musb_hdrc.ko on boot, and repack
         env:
           IMG_NAME: ${{ steps.ver.outputs.img_name }}
         run: |
           set -euo pipefail
-          BASE_IMG=$(find work/v64 -name "*.img" | head -n 1)
+          BASE_IMG=$(find work/v64 -name "*ofox*.img" | head -n 1)
+          if [ -z "${BASE_IMG}" ]; then
+            BASE_IMG=$(find work/v64 -name "*.img" | head -n 1)
+          fi
           echo "Unpacking base image: ${BASE_IMG}"
           python3 /tmp/mkbootimg/unpack_bootimg.py \
             --boot_img "${BASE_IMG}" \
@@ -142,6 +147,7 @@ jobs:
           mkdir -p work/ramdisk/lib/modules
           cp -f work/phy-generic.ko work/ramdisk/lib/modules/phy-generic.ko
           chmod 0644 work/ramdisk/lib/modules/phy-generic.ko
+          echo "=== USB/PHY modules in ramdisk ==="
           ls -lh work/ramdisk/lib/modules/ | grep -iE "phy|musb" || true
 
           # Update init.kalashnikov_modules.rc to load phy-generic.ko FIRST on boot
@@ -202,8 +208,8 @@ jobs:
           prerelease: false
           make_latest: "true"
           body: |
-            - Base: `kalashnikov-ts12-v64`
-            - Fix: Added `phy-generic.ko` (`usb_phy_generic_register` / `usb_phy_generic_unregister`) and loaded it **before** `musb_hdrc.ko` and `musb_main.ko` during `on boot` via `init.kalashnikov_modules.rc`.
-            - Kept all three out of `first_stage_init` `modules.load` so the phone remains safe and flushes `console-ramoops-0` on failure.
+            - Base: `boot-kalashnikov-ofox-ts12-v64.img` (`kalashnikov-ts12-v64`)
+            - Fix: Added `phy-generic.ko` (`usb_phy_generic_register` / `usb_phy_generic_unregister`) from Stage 7 artifact `kalashnikov-kv66-ts9-v1` (run `52909594712`) and loaded it **before** `musb_hdrc.ko` and `musb_main.ko` during `on boot` via `init.kalashnikov_modules.rc`.
+            - Kept all three out of `first_stage_init` `modules.load` so boot stays safe and flushes `console-ramoops-0`.
             - Reminder: backup `boot_a.img`, flash ONLY `boot_a`, unplug charger on first test boot, never touch `preloader`/`lk`/`nvram`.
           files: work/out/*.img
