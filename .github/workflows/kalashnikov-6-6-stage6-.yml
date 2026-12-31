@@ -124,7 +124,7 @@ jobs:
 
           ls -lh "$OUT/x6831-mt6768.dtb"
 
-      - name: Auto-resolve .ko + deps, check duplicate symbols, pack Header v2
+      - name: Minimal clean eMMC/MSDC .ko + deps, pack Header v2
         env:
           VER: v${{ github.run_number }}
           TS_TAG: ts${{ env.TS_NUM }}-v${{ github.run_number }}
@@ -151,8 +151,26 @@ jobs:
           TS_TAG = os.environ.get("TS_TAG", "ts8-v0")
 
           EXCLUDE_MODS = {
+              # Duplicate symbol bringup stubs
               "mtk_scpsys_bringup",
               "scpsys_dummy",
+              # Non-MT6768 / FF-A / UFS / heavy debug/display modules that caused v11 reboot at ffa_v11
+              "ffa_v11",
+              "mcDrvModule_ffa",
+              "ufs_mediatek_dbg",
+              "ufs_mediatek_mod_ise",
+              "ise_lpm",
+              "mtk_ise_mailbox",
+              "rpmb",
+              "rpmb_mtk",
+              "mtk_mmc_dbg",
+              "mtk_mmc",
+              "mtk_mmc_wp",
+              "device_apc_mt6765",
+              "device_apc_common",
+              "pinctrl_mtk_common_v2_debug",
+              "mediatek_drm",
+              "mtk_mml",
           }
 
           # 1. Index all .ko files inside prev_artifact
@@ -163,11 +181,6 @@ jobs:
                       mod_name = fn[:-3].replace("-", "_")
                       ko_map[mod_name] = os.path.join(dp, fn)
           print(f"Indexed {len(ko_map)} .ko modules from prev_artifact")
-
-          for kw in ["msdc", "mtk_sd", "mmc", "cqhci", "mt6768", "pinctrl", "pwrap", "mt6358", "regulator", "aee"]:
-              matches = sorted([k for k in ko_map if kw in k])
-              if matches:
-                  print(f"  MATCH [{kw}] ({len(matches)}): {', '.join(matches[:20])}")
 
           def get_depends(path):
               try:
@@ -189,50 +202,37 @@ jobs:
                   syms = set()
                   for ln in out.splitlines():
                       parts = ln.split()
-                      if len(parts) >= 3:
-                          name = parts[2]
-                          if name.startswith("__ksymtab_"):
-                              syms.add(name[len("__ksymtab_"):])
+                      if len(parts) >= 3 and parts[2].startswith("__ksymtab_"):
+                          syms.add(parts[2][len("__ksymtab_"):])
                   return syms
               except Exception:
                   return set()
 
-          # 2. Seed list: clocks/power/pinctrl/pmic-wrap/mt6358 + eMMC/MSDC + charger + touch
+          # 2. Strictly minimal boot + MT6768 power/clk/pinctrl/PMIC + eMMC/MSDC seed list
           seed_patterns = [
-              r"^clk_common$",
-              r"^clk_mt6768",
-              r"^clk_bringup$",
-              r"^mtk_scpsys$",
-              r"^mtk_pm_domain",
-              r"^pinctrl_mt6768",
-              r"^pinctrl_mtk_v2$",
-              r"^mtk_pmic_wrap$",
-              r"^mt6358",
-              r"^mt635x",
-              r"^mtk_wdt$",
-              r"^nvmem_mt635",
-              r"^mtk_devinfo$",
-              # eMMC / MSDC storage
-              r"^mtk_sd$",
-              r"^cqhci$",
-              r"^mmc_",
-              r"^msdc",
-              r"^mtk_mmc",
-              r"^mtk_boot",
-              r"^bootprof$",
               r"^aee_aed$",
-              r"^aee_",
+              r"^clk_common$",
+              r"^clk_bringup$",
+              r"^clk_mt6768",
+              r"^mtk_scpsys$",
+              r"^mtk_scpsys_mt6768$",
+              r"^mtk_pm_domain_disable_unused$",
+              r"^pinctrl_mtk_v2$",
+              r"^pinctrl_mt6768",
+              r"^mtk_pmic_wrap$",
+              r"^mt635x_auxadc$",
+              r"^nvmem_mt635x_efuse$",
+              r"^mtk_wdt$",
+              r"^bootprof$",
               r"^log_store$",
-              # I2C / Charger / Battery / Touch
+              r"^mrdump$",
+              # eMMC / MSDC host controller
+              r"^cqhci$",
+              r"^mtk_sd$",
+              r"^mmc_core$",
+              r"^mmc_block$",
+              # Core I2C bus
               r"^i2c_mt65xx$",
-              r"^mtk_charger_algorithm_class$",
-              r"^mtk_charger_framework$",
-              r"^mtk_battery_manager$",
-              r"^mtk_battery_oc_throttling$",
-              r"^tcpc_rt1711h$",
-              r"^rt9471$",
-              r"^rt9759$",
-              r"^ilitek_i2c$",
           ]
 
           seeds = []
@@ -243,7 +243,7 @@ jobs:
                   if re.search(pat, k) and k not in seeds:
                       seeds.append(k)
 
-          # 3. Recursive topological resolve of depends=
+          # 3. Recursive topological resolve of depends= (respecting EXCLUDE_MODS)
           order = []
           visited = set()
           visiting = set()
@@ -266,27 +266,25 @@ jobs:
           for s in seeds:
               resolve(s)
 
-          print(f"Resolved {len(order)} modules (before duplicate-symbol filter)")
+          print(f"Resolved {len(order)} minimal modules (before duplicate-symbol filter)")
 
-          # 4. Detect duplicate exported symbols (__ksymtab_*) to prevent init abort
+          # 4. Duplicate exported symbol detector
           sym_owner = {}
           filtered_order = []
-          skipped_dups = []
           for m in order:
               syms = get_exported_symbols(ko_map[m])
               dups = [(s, sym_owner[s]) for s in sorted(syms) if s in sym_owner]
               if dups:
                   print(f"SKIP DUPLICATE SYMBOL MOD: {m} -> {dups[:5]}")
-                  skipped_dups.append((m, dups[:5]))
                   continue
               for s in syms:
                   sym_owner[s] = m
               filtered_order.append(m)
 
           order = filtered_order
-          print(f"Kept {len(order)} modules after duplicate-symbol check (skipped {len(skipped_dups)})")
+          print(f"Kept {len(order)} clean modules")
 
-          # 5. Copy + strip debug symbols into staged_ko and generate Android libmodprobe-compatible metadata
+          # 5. Copy + strip debug symbols and write Android libmodprobe metadata
           staged_dir = "staged_ko"
           total_bytes = 0
           kept = []
@@ -304,13 +302,11 @@ jobs:
 
           fn_by_mod = {m: fn for m, fn, _, _ in kept}
 
-          # modules.load & modules.load.recovery: bare filenames ONLY (no /lib/modules/ prefix)
           load_content = "".join(f"{fn}\n" for _, fn, _, _ in kept)
           for load_name in ("modules.load", "modules.load.recovery"):
               with open(os.path.join(staged_dir, load_name), "w") as f:
                   f.write(load_content)
 
-          # modules.dep: RELATIVE filenames ONLY (required by Android libmodprobe!)
           dep_lines = []
           for m, fn, _, _ in kept:
               dfiles = [fn_by_mod[d] for d in deps_map.get(m, []) if d in fn_by_mod]
@@ -326,10 +322,9 @@ jobs:
                   for a in get_aliases(dst):
                       f.write(f"alias {a} {m}\n")
 
-          with open(os.path.join(staged_dir, "modules.softdep"), "w") as f:
-              pass
-          with open(os.path.join(staged_dir, "modules.blocklist"), "w") as f:
-              pass
+          for empty_meta in ("modules.softdep", "modules.blocklist"):
+              with open(os.path.join(staged_dir, empty_meta), "w") as f:
+                  pass
 
           for check_name in ("modules.load", "modules.load.recovery", "modules.dep"):
               txt = open(os.path.join(staged_dir, check_name)).read()
@@ -340,8 +335,8 @@ jobs:
           print("=== modules.load (all) ===")
           for m, fn, _, sz in kept:
               print(f"  {fn} ({sz//1024}K)")
-          print("=== modules.dep (first 30) ===")
-          for ln in dep_lines[:30]:
+          print("=== modules.dep (all) ===")
+          for ln in dep_lines:
               print("  " + ln.strip())
 
           def pad(b, page=PAGESIZE):
@@ -383,9 +378,6 @@ jobs:
               with tempfile.TemporaryDirectory() as tmp:
                   subprocess.run(["cpio", "-idm", "--quiet"], input=cpio_bytes, cwd=tmp, check=True)
                   mod_dst = os.path.join(tmp, "lib", "modules")
-                  if os.path.isdir(mod_dst):
-                      existing = sorted(os.listdir(mod_dst))
-                      print(f"Existing files in {os.path.basename(gz_path)} lib/modules ({len(existing)}): {', '.join(existing[:20])}")
                   os.makedirs(mod_dst, exist_ok=True)
 
                   for fn in sorted(os.listdir(staged_dir)):
@@ -480,18 +472,16 @@ jobs:
           cat > pkg/RELEASE_NOTES.md << EOF
           # Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (${VER})
 
-          ## Milestone Reached in R10 (v10)
-          - **FIRST \`.ko\` MODULE LOADING IN \`first_stage_init\`!**
-            - \`aee_aed.ko\` — Loaded cleanly (\`aee kernel api ready\`)
-            - \`clk-common.ko\` — Loaded cleanly
-            - \`clk-bringup.ko\` — Loaded cleanly
-            - \`mtk-scpsys.ko\` — Loaded cleanly
-          - **Exact Blocker Found in R10:** \`mtk-scpsys-bringup.ko\` failed with \`scpsys_dummy: exports duplicate symbol init_scp (owned by mtk_scpsys)\`, causing \`first_stage_init\` to reboot to \`bootloader\`.
+          ## R11 (v11) Hardware Bringup Verified
+          - \`mt-pmic-pwrap 1000d000.pwrap: [PWRAP] Write Test pass\` -> \`pwrap probe success!\`
+          - \`mtk-wdt 10007000.toprgu: Watchdog enabled (timeout=31 sec, nowayout=0)\`
+          - \`mrdump_cblock_init: done.\`
+          - Exact blocker found: \`un-recorded module: ffa_v11\` pulled in transitively by \`mtk-mmc-dbg\` / \`mtk-mmc\` (along with UFS/ISE/DRM/MML modules).
 
           ## Fixes in TS ${TS_NUM} (${VER})
-          - Bumped milestone tag to **TS ${TS_NUM}** (\`Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (${VER})\`).
-          - Explicitly excluded \`mtk_scpsys_bringup\` / \`scpsys_dummy\` and tightened regex to \`^mtk_scpsys$\`.
-          - Added automatic \`llvm-nm\` duplicate exported symbol (\`__ksymtab_*\`) detector to skip any conflicting modules before packing.
+          - Excluded \`ffa_v11\`, \`mcDrvModule_ffa\`, \`ufs_mediatek_*\`, \`ise_*\`, \`rpmb*\`, \`mtk_mmc_dbg\`, \`mtk_mmc\`, \`mtk_mmc_wp\`, \`device_apc_mt6765\`, \`mediatek_drm\`, and \`mtk_mml\`.
+          - Added \`mtk_scpsys_mt6768\` to the minimal boot/power/clk/pinctrl/PMIC + \`cqhci\`/\`mtk_sd\` eMMC stack.
+          - Kept relative \`modules.dep\`, duplicate-symbol check, 50/50 DTBO symbols, and \`bootopt=64S3,32N2,64N2\`.
 
           ## Safety Notes
           - Keep a backup of your working \`boot_a.img\` before flashing.
