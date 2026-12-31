@@ -1,4 +1,4 @@
-name: Kalashnikov-KV-6-6-Pre-Boot-TS8
+name: Kalashnikov-KV-6-6-Pre-Boot-TS9
 
 on:
   workflow_dispatch:
@@ -19,12 +19,13 @@ permissions:
   contents: write
 
 env:
-  TS_NUM: "8"
+  TS_NUM: "9"
 
 jobs:
   pre-boot-stage6:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+
     steps:
       - name: Check out device modules repo
         uses: actions/checkout@v4
@@ -141,7 +142,7 @@ jobs:
               print(m.group(0))
           '
 
-      - name: Minimal clean eMMC/MSDC .ko + deps, pack Header v2
+      - name: Minimal clean eMMC/MSDC + PMIC regulator .ko + deps, pack Header v2
         env:
           VER: v${{ github.run_number }}
           TS_TAG: ts${{ env.TS_NUM }}-v${{ github.run_number }}
@@ -165,7 +166,7 @@ jobs:
           HEADER_SIZE = 1660
           BOARD = b""
           CMDLINE = b"bootopt=64S3,32N2,64N2"
-          TS_TAG = os.environ.get("TS_TAG", "ts8-v0")
+          TS_TAG = os.environ.get("TS_TAG", "ts9-v0")
 
           EXCLUDE_MODS = {
               # Duplicate symbol bringup stubs
@@ -203,6 +204,11 @@ jobs:
                       ko_map[mod_name] = os.path.join(dp, fn)
           print(f"Indexed {len(ko_map)} .ko modules from prev_artifact")
 
+          print("=== Available pmic/clk/pinctrl/mmc/regulator .ko candidates ===")
+          for k in sorted(ko_map):
+              if any(w in k for w in ("mt6358", "mt6397", "regulator", "clk_mt6768", "pinctrl", "mtk_sd", "cqhci", "mmc", "scpsys")):
+                  print(f"  {k} -> {os.path.basename(ko_map[k])}")
+
           def get_depends(path):
               try:
                   out = subprocess.check_output(["modinfo", "-F", "depends", path], text=True, stderr=subprocess.DEVNULL).strip()
@@ -229,20 +235,23 @@ jobs:
               except Exception:
                   return set()
 
-          # 2. Minimal boot + MT6768 power/clk/pinctrl/PMIC + mrdump (needed by blocktag) + eMMC/MSDC
+          # 2. Strict bringup order (matching stock 4.19.191 6-step eMMC sequence):
+          #    clk -> pinctrl -> pwrap -> mt6397/mt6358 regulator (vemc) -> scpsys -> mrdump -> cqhci/mtk_sd
           seed_patterns = [
               r"^aee_aed$",
               r"^clk_common$",
               r"^clk_bringup$",
               r"^clk_mt6768",
-              r"^mtk_scpsys$",
-              r"^mtk_scpsys_mt6768$",
-              r"^mtk_pm_domain_disable_unused$",
               r"^pinctrl_mtk_v2$",
               r"^pinctrl_mt6768",
               r"^mtk_pmic_wrap$",
-              r"^mt635x_auxadc$",
+              r"^mt6397",
+              r"^mt6358",
+              r"^mt635x",
               r"^nvmem_mt635x_efuse$",
+              r"^mtk_scpsys$",
+              r"^mtk_scpsys_mt6768$",
+              r"^mtk_pm_domain_disable_unused$",
               r"^mtk_wdt$",
               r"^bootprof$",
               r"^mrdump$",
@@ -296,7 +305,6 @@ jobs:
               for s in syms:
                   sym_owner[s] = m
               filtered_order.append(m)
-
           order = filtered_order
           print(f"Kept {len(order)} clean modules")
 
@@ -317,7 +325,6 @@ jobs:
           print(f"Total stripped .ko size: {total_bytes / 1048576:.2f} MiB ({len(kept)} files)")
 
           fn_by_mod = {m: fn for m, fn, _, _ in kept}
-
           load_content = "".join(f"{fn}\n" for _, fn, _, _ in kept)
           for load_name in ("modules.load", "modules.load.recovery"):
               with open(os.path.join(staged_dir, load_name), "w") as f:
@@ -395,10 +402,8 @@ jobs:
                   subprocess.run(["cpio", "-idm", "--quiet"], input=cpio_bytes, cwd=tmp, check=True)
                   mod_dst = os.path.join(tmp, "lib", "modules")
                   os.makedirs(mod_dst, exist_ok=True)
-
                   for fn in sorted(os.listdir(staged_dir)):
                       shutil.copy2(os.path.join(staged_dir, fn), os.path.join(mod_dst, fn))
-
                   load_lines = [l.strip() for l in open(os.path.join(staged_dir, "modules.load")) if l.strip()]
 
                   rc_path = os.path.join(tmp, "init.kalashnikov_modules.rc")
@@ -406,7 +411,6 @@ jobs:
                       f.write("on early-init\n")
                       for ko in load_lines:
                           f.write(f"    insmod /lib/modules/{ko}\n")
-
                   for rc_cand in ["init.recovery.mt6768.rc", "init.rc"]:
                       cand_path = os.path.join(tmp, rc_cand)
                       if os.path.exists(cand_path):
@@ -452,6 +456,7 @@ jobs:
               hdr += struct.pack("<I", len(dtb_bytes))
               hdr += struct.pack("<Q", DTB_ADDR)
               assert len(hdr) == HEADER_SIZE
+
               img = pad(bytes(hdr)) + pad(kernel_bytes) + pad(ramdisk_bytes) + pad(dtb_bytes)
               assert len(img) <= MAX_BOOT_SIZE, f"{out_path} too large: {len(img)} > {MAX_BOOT_SIZE}"
               with open(out_path, "wb") as f:
@@ -488,13 +493,17 @@ jobs:
           cat > pkg/RELEASE_NOTES.md << EOF
           # Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (${VER})
 
-          ## Root Cause Found in v14 Audit & R14
-          - \`mtk-sd.ko\` has **no** \`mediatek,mt6768-mmc\` alias in its \`of_device_id\` table (it supports \`mediatek,mt6779-mmc\`, \`mediatek,mt8183-mmc\`, etc.), so \`11230000.mmc\` never bound to \`mtk-sd.ko\`!
-          - Removing \`mrdump\` in v14 triggered \`blocktag: Unknown symbol mrdump_set_extra_dump (err -2)\`.
+          ## Bug Analysis (from R15 Kalashnikov 6.6.165 log vs Stock 4.19.191)
+          - **Milestone:** Linux \`6.6.165-4k-g1092b628660d\` booted past LK, DTBO overlay (50/50), and \`CMDLINE\` into Android \`first_stage_init\` at \`t=3.737s\`. \`pwrap\` (\`[PWRAP] Write Test pass\`) and \`mrdump_cblock_init\` succeeded.
+          - **Failure Point (\`t=13.866s\`):** \`init: Wait for partitions returned after 10000ms\` — \`boot_a\`, \`super\`, \`vbmeta_a\`, etc. never appeared.
+          - **Root Cause:** Zero hits in \`R15\` for \`clk-mt6768\`, \`pinctrl-mt6768\`, \`mt6358\`/\`regulator\` (\`vemc\` rail), \`cqhci\`, and \`mtk-sd\`. \`mtk-scpsys-mt6768\` stalled with \`get basic clk disp fail -517\`.
+          - **Gap in TS8 (v15):** \`seed_patterns\` did not include \`mt6397\`/\`mt6358\` (required for \`mt6358-regulator\` / \`vemc\` in Stock 4.19.191 boot steps 3–4), and \`mtk_scpsys_mt6768\` was ordered before \`pinctrl\`/\`pwrap\`/\`PMIC\`.
 
-          ## Fixes in TS ${TS_NUM} (${VER})
-          - Added fallback compatible string: \`compatible = "mediatek,mt6768-mmc", "mediatek,mt6779-mmc";\` on \`&mmc0\`.
-          - Restored \`mrdump\` so \`blocktag\` -> \`cqhci\` -> \`mtk-sd\` load cleanly together.
+          ## Fixes & CHANGELOG in TS ${TS_NUM} (${VER})
+          - Added \`r"^mt6397"\`, \`r"^mt6358"\`, and \`r"^mt635x"\` to \`seed_patterns\` for PMIC MFD & \`vemc\` regulator probing.
+          - Reordered \`seed_patterns\` strictly to match Stock 4.19.191 eMMC bringup order: \`clk_mt6768\` -> \`pinctrl\` -> \`mtk_pmic_wrap\` -> \`mt6397\`/\`mt6358\` -> \`mtk_scpsys_mt6768\` -> \`mrdump\` -> \`cqhci\`/\`mtk_sd\`.
+          - Added CI log listing of all available \`pmic/clk/pinctrl/mmc/regulator\` \`.ko\` candidates inside Stage 4 artifact \`${SRC_RUN_ID}\`.
+          - Kept \`&mmc0\` \`compatible = "mediatek,mt6768-mmc", "mediatek,mt6779-mmc";\`, \`mt_pmic_vsim1/2_ldo_reg\`, and \`mrdump\`.
 
           ## Safety Notes
           - Keep a backup of your working \`boot_a.img\` before flashing.
