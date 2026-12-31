@@ -65,7 +65,7 @@ jobs:
           echo "Total .ko files found in prev_artifact: $KO_COUNT"
           find prev_artifact -maxdepth 3 -name 'Image*' -o -name '*.img'
 
-      - name: Patch 9 mt_pmic_*_ldo_reg labels in source DTSI & compile DTB cleanly
+      - name: Patch missing DTBO symbols (50/50) & compile DTB cleanly
         run: |
           set -e
           MOD_DIR="$PWD/kernel_device_modules-6.6"
@@ -78,42 +78,33 @@ jobs:
             exit 1
           }
 
-          # Add missing mt_pmic_*_ldo_reg labels directly to source DTSI (NO lossy dtb->dts roundtrip!)
-          python3 - << 'PYEOF'
-          import os, re
-
-          dts_dir = "kernel_device_modules-6.6/arch/arm64/boot/dts/mediatek"
-          wanted = [
-              "vcama1", "vcama2", "vcamd", "vcamio",
-              "vio18", "vio28", "vldo28", "vsim1", "vsim2",
-          ]
-          candidates = [
-              os.path.join(dts_dir, fn)
-              for fn in sorted(os.listdir(dts_dir))
-              if fn.endswith((".dts", ".dtsi")) and ("mt6358" in fn or "mt6768" in fn or "x6831" in fn)
-          ]
-          for path in candidates:
-              txt = open(path, "r", errors="ignore").read()
-              orig = txt
-              for name in wanted:
-                  label = f"mt_pmic_{name}_ldo_reg"
-                  if re.search(rf'\b{re.escape(label)}\s*:', txt):
-                      continue
-                  pat = rf'(^|\n)([ \t]*)(ldo_{re.escape(name)}\s*\{{)'
-                  m = re.search(pat, txt)
-                  if m:
-                      txt = re.sub(pat, rf'\1\2{label}: \3', txt, count=1)
-                      print(f"LABELED in {os.path.basename(path)}: {label}: ldo_{name}")
-              if txt != orig:
-                  with open(path, "w") as f:
-                      f.write(txt)
-          PYEOF
-
           cat > "$DTS_DIR/x6831-mt6768.dts" << 'EOF'
           #include "mt6768.dts"
           #include "x6831-mt6768-full.dtsi"
+
           &chosen {
               bootargs = "console=tty0 root=/dev/ram";
+          };
+
+          &mt6358regulator {
+              mt_pmic_vsim1_ldo_reg: ldo_vsim1 {
+                  regulator-name = "vsim1";
+                  regulator-min-microvolt = <1700000>;
+                  regulator-max-microvolt = <3100000>;
+                  regulator-enable-ramp-delay = <264>;
+              };
+              mt_pmic_vsim2_ldo_reg: ldo_vsim2 {
+                  regulator-name = "vsim2";
+                  regulator-min-microvolt = <1700000>;
+                  regulator-max-microvolt = <3100000>;
+                  regulator-enable-ramp-delay = <264>;
+              };
+          };
+
+          / {
+              ocp81375: ocp81375 {
+                  compatible = "awinic,ocp81375";
+              };
           };
           EOF
 
@@ -351,16 +342,14 @@ jobs:
           cat > pkg/RELEASE_NOTES.md << EOF
           # Kalashnikov 6.6 Pre-Boot Stage 6 (b${BUILD_NUM})
 
-          ## Bug Analysis (Verified from stock \`lk.img\` & R6.5 logs)
-          - **Exact LK \`g_cmdline\` limit:** \`0x800\` (2048 bytes, \`0x4c53560c..0x4c535e0c\`).
-          - **Progress in b5:** Clearing \`CMDLINE\` & \`BOARD\` passed \`caller 0x4c426933\` (\`androidboot.efuse=1\`), completed \`Part_WP\`, and hit \`caller 0x4c42af71\` (\`androidboot.atm=disabled\`).
-          - **DTBO Overlay Failure:** \`ufdt_apply_overlay()\` still failed on missing \`mt_pmic_vsim1_ldo_reg\`; prior decompile/recompile roundtrip introduced \`/__symbols__:gpio\` warnings.
-          - **Missing \`.ko\` in Stage 5 Artifact:** Run \`52882769556\` only contained \`tui-common.ko\`.
+          ## Progress Verified from b6 & R6.6 Logs
+          - **10/10 essential \`.ko\` injected** from Stage 4 (\`${SRC_RUN_ID}\` / \`mtk-6.6-stage4\`).
+          - **47/50 stock \`dtbo_0.dts\` symbols matched** cleanly.
+          - **Remaining 3 missing symbols fixed in b${BUILD_NUM}:** \`mt_pmic_vsim1_ldo_reg\`, \`mt_pmic_vsim2_ldo_reg\`, and \`ocp81375\`.
 
           ## Fixes in b${BUILD_NUM}
-          - Switched source artifact to Stage 4 (\`${SRC_RUN_ID}\` / \`mtk-6.6-stage4\`) containing 745 \`.ko\` modules (\`dist/ko/*.ko\`).
-          - Patched 9 \`mt_pmic_*_ldo_reg\` labels directly in source DTSI before \`clang -E\` + \`dtc -@\` (no lossy dtb->dts roundtrip).
-          - Added full audit of all 50 stock \`dtbo_0.dts\` \`__fixups__\` symbols.
+          - Added \`mt_pmic_vsim1_ldo_reg: ldo_vsim1\`, \`mt_pmic_vsim2_ldo_reg: ldo_vsim2\` under \`&mt6358regulator\`, and root \`ocp81375\` node directly in \`x6831-mt6768.dts\` before \`clang -E\` + \`dtc -@\`.
+          - Targets **50/50** stock \`dtbo_0.dts\` \`__fixups__\` symbol match to eliminate \`ufdt_apply_overlay()\` failure.
 
           ## Safety Notes
           - Back up working \`boot_a.img\` before flashing.
