@@ -62,7 +62,7 @@ jobs:
           github-token: ${{ github.token }}
           path: prev_artifact
 
-      - name: Patch missing DTBO symbols (50/50) & compile DTB cleanly
+      - name: Patch DTBO symbols (50/50), force mmc0 okay & compile DTB
         run: |
           set -e
           MOD_DIR="$PWD/kernel_device_modules-6.6"
@@ -81,6 +81,10 @@ jobs:
 
           &chosen {
               bootargs = "console=tty0 root=/dev/ram";
+          };
+
+          &mmc0 {
+              status = "okay";
           };
 
           &mt6358regulator {
@@ -124,6 +128,39 @@ jobs:
 
           ls -lh "$OUT/x6831-mt6768.dtb"
 
+      - name: Audit eMMC/clk/pinctrl/regulator config & mmc0 DT node
+        run: |
+          set -e
+          echo "=== CONFIG AUDIT (prev_artifact .config) ==="
+          CFG=$(find prev_artifact -name ".config" | head -n1 || true)
+          if [ -n "$CFG" ]; then
+            echo "Found config: $CFG"
+            grep -E "CONFIG_(MMC|COMMON_CLK_MT6768|COMMON_CLK_MEDIATEK|PINCTRL_MT6768|PINCTRL_MTK|REGULATOR_MT6358|MFD_MT6397|MFD_MT6358|MTK_PMIC_WRAP|MTK_DVFSRC)" "$CFG" || true
+          else
+            echo "WARN: No .config found in prev_artifact"
+          fi
+
+          echo "=== MODINFO AUDIT (mtk-sd.ko & cqhci.ko) ==="
+          for name in mtk-sd.ko cqhci.ko; do
+            F=$(find prev_artifact -name "$name" | head -n1 || true)
+            if [ -n "$F" ]; then
+              echo "--- $F ---"
+              modinfo -F depends "$F" | sed 's/^/  depends: /'
+              modinfo -F alias "$F" | sed 's/^/  alias: /'
+            else
+              echo "MISSING: $name"
+            fi
+          done
+
+          echo "=== DTB AUDIT (mmc@11230000) ==="
+          dtc -I dtb -O dts out/dts/x6831-mt6768.dtb 2>/dev/null | \
+            python3 -c '
+          import sys, re
+          s = sys.stdin.read()
+          for m in re.finditer(r"mmc@11230000\s*\{[^}]*\}", s, re.S):
+              print(m.group(0))
+          '
+
       - name: Minimal clean eMMC/MSDC .ko + deps, pack Header v2
         env:
           VER: v${{ github.run_number }}
@@ -156,8 +193,9 @@ jobs:
               "scpsys_dummy",
               # Missing symbol in v12: Unknown symbol gpio_dump_regs_range (err -2)
               "i2c_mt65xx",
-              # Noisy vmalloc warning / ioremap_wc failed (not needed for eMMC)
+              # Noisy log spam in v12/v13 (not needed for eMMC mount)
               "log_store",
+              "mrdump",
               # Non-MT6768 / FF-A / UFS / heavy debug/display modules
               "ffa_v11",
               "mcDrvModule_ffa",
@@ -228,7 +266,6 @@ jobs:
               r"^nvmem_mt635x_efuse$",
               r"^mtk_wdt$",
               r"^bootprof$",
-              r"^mrdump$",
               # eMMC / MSDC host controller
               r"^cqhci$",
               r"^mtk_sd$",
@@ -266,8 +303,6 @@ jobs:
 
           for s in seeds:
               resolve(s)
-
-          print(f"Resolved {len(order)} minimal modules (before duplicate-symbol filter)")
 
           # 4. Duplicate exported symbol detector
           sym_owner = {}
@@ -473,13 +508,14 @@ jobs:
           cat > pkg/RELEASE_NOTES.md << EOF
           # Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (${VER})
 
-          ## R12 (v12) Verified Progress
-          - **13+ core MT6768 modules loaded cleanly together:** \`aee_aed\`, \`clk_common\`, \`clk_bringup\`, \`mtk_scpsys\`, \`mtk_scpsys_mt6768\`, \`mtk_pm_domain_disable_unused\`, \`pinctrl_mtk_v2\`, \`mtk_pmic_wrap\`, \`mt635x_auxadc\`, \`nvmem_mt635x_efuse\`, \`mtk_wdt\`, \`bootprof\`, \`mrdump\`.
-          - **Exact blocker found at the last module:** \`i2c_mt65xx: Unknown symbol gpio_dump_regs_range (err -2)\`.
+          ## R13 (v13) Result
+          - All minimal boot/eMMC \`.ko\` modules loaded with **zero** errors/crashes (\`initrd: 14420K\`).
+          - \`first_stage_init\` completed the full 10s \`BlockDevInitializer\` wait, but \`11230000.mmc\` never printed a probe or deferred-probe line.
 
-          ## Fixes in TS ${TS_NUM} (${VER})
-          - Excluded \`i2c_mt65xx\` (not required for eMMC/MSDC mount) so \`first_stage_init\` proceeds past module loading into \`BlockDevInitializer\`.
-          - Excluded \`log_store\` to eliminate the noisy \`vmalloc\` / \`ioremap_wc failed\` warning.
+          ## Changes in TS ${TS_NUM} (${VER})
+          - Explicitly forced \`&mmc0 { status = "okay"; };\` in \`x6831-mt6768.dts\`.
+          - Excluded \`mrdump\` to remove ~100 lines of \`mrdump_ka_work_func\` spam from \`console-ramoops-0\`.
+          - Added \`Audit eMMC/clk/pinctrl/regulator config & mmc0 DT node\` step to inspect Stage 4 \`.config\`, \`mtk-sd.ko\`/\`cqhci.ko\` \`modinfo\`, and compiled \`mmc@11230000\` node.
 
           ## Safety Notes
           - Keep a backup of your working \`boot_a.img\` before flashing.
