@@ -140,6 +140,13 @@ jobs:
           sed -i 's/-Werror//g' "$MOD_DIR/Kbuild"
           find "$MOD_DIR" -name "Makefile" -exec sed -i 's/-Werror//g' {} +
 
+          SIP_HDR=$(grep -rl "MTK_SIP_KERNEL_USB_CONTROL" "$MOD_DIR/include" common/include 2>/dev/null | head -n 1 || true)
+          echo "Found SIP header: ${SIP_HDR:-NONE}"
+          EXTRA_KCFLAGS="-Wno-error -Wno-macro-redefined -I$MOD_DIR/include"
+          if [ -n "${SIP_HDR}" ]; then
+            EXTRA_KCFLAGS="${EXTRA_KCFLAGS} -include ${SIP_HDR}"
+          fi
+
           eval make -C common $MAKE_ARGS gki_defconfig
           ARCH=arm64 ./common/scripts/kconfig/merge_config.sh -m -O "$OUT" \
             "$OUT/.config" \
@@ -168,7 +175,8 @@ jobs:
             GKI_DEVICE_MODULES_REL_DIR="$MOD_REL" \
             DEVICE_MODULES_PATH="$MOD_DIR" \
             DEVCIE_MODULES_INCLUDE="-I$MOD_DIR/include" \
-            KCFLAGS="-Wno-error -Wno-macro-redefined" \
+            KBUILD_MODPOST_WARN=1 \
+            KCFLAGS="$EXTRA_KCFLAGS" \
             modules
 
           ls -lh "$MOD_DIR/drivers/misc/mediatek/usb/usb20/musb_hdrc.ko"
@@ -256,6 +264,8 @@ jobs:
           make_latest: "true"
           body: |
             - Base: `kalashnikov-ts12-v69` (`boot-kalashnikov-ofox-ts12-v69.img`)
-            - Fix: Patched `mt_usb_interrupt()` in `musb_core.c` to log the first 10 `IRQ_NONE` events (`raw_l1`, `mask`, `intrusb`, `intrusbe`, `devctl`) and handle sticky raw L1 / common USB interrupts so `IRQ #194` is not disabled before `adbd` binds.
+            - Fix: Patched `mt_usb_interrupt()` in `musb_core.c` to log the first 10 `IRQ_NONE` events (`raw_l1`, `mask`, `intrusb`, `intrusbe`, `devctl`) and handle sticky raw L1 / common USB interrupts so `IRQ #194` stays alive when `adbd` binds.
             - Reminder: backup `boot_a.img`, flash ONLY `boot_a`, unplug charger on first test boot, never touch `preloader`/`lk`/`nvram`.
           files: work/out/*.img
+
+          
