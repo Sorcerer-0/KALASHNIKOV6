@@ -50,7 +50,6 @@ jobs:
           ls -lh "$PANEL"
           if grep -q "lcm_drv.h" "$PANEL"; then
             echo "ERROR: $PANEL is still the legacy 4.19 driver (includes lcm_drv.h)!"
-            echo "Replace it with the converted Linux 6.6 DRM panel-txd-ili7807s-vdo-90hz.c first."
             exit 1
           fi
           grep -q "drm/drm_panel.h" "$PANEL"
@@ -125,7 +124,7 @@ jobs:
             done
           fi
 
-      - name: Build GKI + MTK modules (with ILI7807S + MT6382 BDG + phy-generic) + DTB
+      - name: Build GKI + MTK modules (ILI7807S + MT6382 BDG=m + spi_slave + phy-generic) + DTB
         working-directory: ack
         run: |
           set -o pipefail
@@ -160,7 +159,7 @@ jobs:
 
           ./common/scripts/config --file "$OUT/.config" \
             --set-str MODULE_SIG_KEY "$SIG_KEY" \
-            --set-str LOCALVERSION "-Kalashnikov" \
+            --set-str LOCALVERSION "-4k" \
             --disable WERROR \
             --module COMMON_CLK_MT6768 \
             --module COMMON_CLK_MT6768_AUDIOSYS \
@@ -184,13 +183,13 @@ jobs:
             --module TCPC_CLASS \
             --module TCPC_RT1711H \
             --module NOP_USB_XCEIV \
-            --enable MTK_MT6382_BDG \
+            --module MTK_MT6382_BDG \
             --module DRM_PANEL_TXD_ILI7807S_VDO_90HZ \
             --enable RD_XZ
 
           eval make -C common $MAKE_ARGS olddefconfig
           echo "=== Verifying x6831 config flags after olddefconfig ==="
-          grep -E "^#? ?CONFIG_(COMMON_CLK_MT6768|PINCTRL_MT6768|MFD_MT6397|REGULATOR_MT6358|MMC_MTK|MMC_CQHCI|CHARGER_RT9471|CHARGER_RT9759|MTK_CHARGER|BATTERY_MT6358|MTK_CHARGER_TYPE_DETECT|MTK_PUMP_EXPRESS_50|TCPC_CLASS|TCPC_RT1711H|NOP_USB_XCEIV|MTK_MT6382_BDG|DRM_PANEL_TXD_ILI7807S_VDO_90HZ|RD_XZ)" "$OUT/.config" || true
+          grep -E "^#? ?CONFIG_(LOCALVERSION|COMMON_CLK_MT6768|PINCTRL_MT6768|MFD_MT6397|REGULATOR_MT6358|MMC_MTK|MMC_CQHCI|CHARGER_RT9471|CHARGER_RT9759|MTK_CHARGER|BATTERY_MT6358|MTK_CHARGER_TYPE_DETECT|MTK_PUMP_EXPRESS_50|TCPC_CLASS|TCPC_RT1711H|NOP_USB_XCEIV|MTK_MT6382_BDG|DRM_PANEL_TXD_ILI7807S_VDO_90HZ|RD_XZ)" "$OUT/.config" || true
 
           eval make -C common $MAKE_ARGS -j$(nproc) Image Image.gz modules
 
@@ -239,16 +238,18 @@ jobs:
 
           ls -lh "$GITHUB_WORKSPACE/dist/ko/" > "$GITHUB_WORKSPACE/dist/modules_list.txt" || true
 
-          echo "=== Key Display / BDG / USB PHY / eMMC / Charger .ko check ==="
-          grep -iE "ili7807s|mediatek-drm|mtk_disp|phy-generic|musb|clk-mt6768|pinctrl-mt6768|mt6358-regulator|mt6397|mtk-sd|cqhci|rt9471|rt9759|rt1711|ilitek|mtk_charger|mtk_battery|mt6358" "$GITHUB_WORKSPACE/dist/modules_list.txt" || true
+          echo "=== Key Display / BDG / SPI-SLV / USB PHY / eMMC / Charger .ko check ==="
+          grep -iE "ili7807s|mediatek-drm|mtk_disp|spi_slave|phy-generic|musb|clk-mt6768|pinctrl-mt6768|mt6358-regulator|mt6397|mtk-sd|cqhci|rt9471|rt9759|rt1711|ilitek|mtk_charger|mtk_battery|mt6358" "$GITHUB_WORKSPACE/dist/modules_list.txt" || true
 
-          if [ -f "$GITHUB_WORKSPACE/dist/ko/phy-generic.ko" ]; then
-            echo "=== phy-generic.ko modinfo ==="
-            modinfo "$GITHUB_WORKSPACE/dist/ko/phy-generic.ko" || true
-          fi
+          for k in phy-generic.ko panel-txd-ili7807s-vdo-90hz.ko mediatek-drm.ko spi_slave.ko; do
+            if [ -f "$GITHUB_WORKSPACE/dist/ko/$k" ]; then
+              echo "=== vermagic $k ==="
+              modinfo -F vermagic "$GITHUB_WORKSPACE/dist/ko/$k" || true
+            fi
+          done
 
-          echo "=== Check panel-txd-ili7807s compile errors (if any) ==="
-          grep -iE "ili7807s|mtk_disp_bdg" "$GITHUB_WORKSPACE/dist/mtk_modules_build.log" | tail -n 40 || true
+          echo "=== Check compile/modpost errors (if any) ==="
+          grep -iE "ERROR: modpost|ili7807s|mtk_disp_bdg|spi_slave" "$GITHUB_WORKSPACE/dist/mtk_modules_build.log" | tail -n 40 || true
           echo "Modules build exit code: $MOD_RC"
           echo "Built .ko count: $(find "$GITHUB_WORKSPACE/dist/ko" -name '*.ko' | wc -l)"
           ccache -s || true
@@ -256,13 +257,13 @@ jobs:
       - name: Generate Release Notes
         run: |
           cat > "$GITHUB_WORKSPACE/dist/RELEASE_NOTES.md" << EOF
-          # ${{ steps.ver.outputs.release_name }} (Stage 7 Display + BDG + USB PHY Build)
+          # ${{ steps.ver.outputs.release_name }} (Stage 7 Display + BDG + SPI-SLV + USB PHY Build)
 
           ## Changes
-          - Enabled \`CONFIG_MTK_MT6382_BDG=y\` in \`mediatek-drm.ko\`.
-          - Exported \`is_bdg_supported\`, \`get_mt6382_init\`, and \`BDG_set_cmdq_V2_DSI0\` from \`mtk_disp_bdg.c\`.
-          - Wired and compiled Linux 6.6 DRM \`panel-txd-ili7807s-vdo-90hz.c\` (\`CONFIG_DRM_PANEL_TXD_ILI7807S_VDO_90HZ=m\`).
-          - Collected in-tree USB & PHY modules (\`drivers/usb\`, \`drivers/phy\`), including \`phy-generic.ko\` (\`CONFIG_NOP_USB_XCEIV=m\`) to satisfy \`usb_phy_generic_register\` / \`usb_phy_generic_unregister\` for \`musb_hdrc.ko\`.
+          - Set \`CONFIG_MTK_MT6382_BDG=m\` so external \`M=\` build compiles \`spi_slave.ko\` (exports \`spislv_init\`, \`spislv_switch_speed_hz\`, \`spislv_write_register_mask\`).
+          - Set \`LOCALVERSION="-4k"\` to match existing \`6.6.165-4k-g1092b628660d\` \`vermagic\`.
+          - Compiled Linux 6.6 DRM \`panel-txd-ili7807s-vdo-90hz.ko\` (\`CONFIG_DRM_PANEL_TXD_ILI7807S_VDO_90HZ=m\`).
+          - Collected in-tree USB & PHY modules including \`phy-generic.ko\` (\`CONFIG_NOP_USB_XCEIV=m\`).
           - Published as a regular release (\`prerelease: false\`).
           EOF
 
