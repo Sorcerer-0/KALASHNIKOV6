@@ -135,7 +135,6 @@ jobs:
           OUT="$PWD/out"
           MOD_DIR="$PWD/kernel_device_modules-6.6"
           MOD_REL="../kernel_device_modules-6.6"
-          MAKE_ARGS="ARCH=arm64 LLVM=1 LLVM_IAS=1 CC='ccache clang' O=$OUT KCONFIG_EXT_PREFIX=$MOD_DIR/"
 
           sed -i 's/-Werror//g' "$MOD_DIR/Kbuild"
           find "$MOD_DIR" -name "Makefile" -exec sed -i 's/-Werror//g' {} +
@@ -147,7 +146,7 @@ jobs:
             EXTRA_KCFLAGS="${EXTRA_KCFLAGS} -include ${SIP_HDR}"
           fi
 
-          eval make -C common $MAKE_ARGS gki_defconfig
+          make -C common ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" O="$OUT" KCONFIG_EXT_PREFIX="$MOD_DIR/" gki_defconfig
           ARCH=arm64 ./common/scripts/kconfig/merge_config.sh -m -O "$OUT" \
             "$OUT/.config" \
             "$MOD_DIR/arch/arm64/configs/mgk_64_k66_defconfig"
@@ -166,10 +165,10 @@ jobs:
             --module MTK_MT6382_BDG \
             --enable RD_XZ
 
-          eval make -C common $MAKE_ARGS olddefconfig
-          eval make -C common $MAKE_ARGS -j$(nproc) modules_prepare
+          make -C common ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" O="$OUT" KCONFIG_EXT_PREFIX="$MOD_DIR/" olddefconfig
+          make -C common ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" O="$OUT" KCONFIG_EXT_PREFIX="$MOD_DIR/" -j$(nproc) modules_prepare
 
-          eval make -C common $MAKE_ARGS -j$(nproc) \
+          make -C common ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" O="$OUT" KCONFIG_EXT_PREFIX="$MOD_DIR/" -j$(nproc) \
             M="$MOD_REL/drivers/misc/mediatek/usb/usb20" \
             DEVICE_MODULES_REL_DIR="$MOD_REL" \
             GKI_DEVICE_MODULES_REL_DIR="$MOD_REL" \
@@ -267,5 +266,3 @@ jobs:
             - Fix: Patched `mt_usb_interrupt()` in `musb_core.c` to log the first 10 `IRQ_NONE` events (`raw_l1`, `mask`, `intrusb`, `intrusbe`, `devctl`) and handle sticky raw L1 / common USB interrupts so `IRQ #194` stays alive when `adbd` binds.
             - Reminder: backup `boot_a.img`, flash ONLY `boot_a`, unplug charger on first test boot, never touch `preloader`/`lk`/`nvram`.
           files: work/out/*.img
-
-          
