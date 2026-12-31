@@ -60,7 +60,7 @@ jobs:
           github-token: ${{ github.token }}
           path: prev_artifact
 
-      - name: Recompile x6831-mt6768.dtb (full DTSI)
+      - name: Recompile x6831-mt6768.dtb (compact bootargs to prevent LK CMDLINE overflow)
         run: |
           set -e
           MOD_DIR="$PWD/kernel_device_modules-6.6"
@@ -76,6 +76,10 @@ jobs:
           cat > "$DTS_DIR/x6831-mt6768.dts" << 'EOF'
           #include "mt6768.dts"
           #include "x6831-mt6768-full.dtsi"
+
+          &chosen {
+              bootargs = "console=tty0 root=/dev/ram vmalloc=400M firmware_class.path=/vendor/firmware loop.max_part=7";
+          };
           EOF
 
           clang -E -nostdinc \
@@ -98,12 +102,13 @@ jobs:
           ls -lh "$OUT/x6831-mt6768.dtb"
 
       - name: Strip essential .ko modules, inject into ramdisk, and pack Header v2
+        env:
+          BUILD_NUM: ${{ github.run_number }}
         run: |
           set -e
           mkdir -p pkg/images staged_ko
-          cp out/dts/x6831-mt6768.dtb pkg/images/x6831-mt6768.dtb
+          cp out/dts/x6831-mt6768.dtb "pkg/images/x6831-mt6768-b${BUILD_NUM}.dtb"
 
-          # Ordered essential modules for first recovery boot (dependency order)
           ESSENTIAL_KO=(
             "mtk_charger_algorithm_class.ko"
             "mtk_charger_framework.ko"
@@ -145,6 +150,7 @@ jobs:
           HEADER_SIZE = 1660
           BOARD = b"CY-X6831-V7520"
           CMDLINE = b"bootopt=64S3,32N2,64N2 buildvariant=user"
+          BUILD_NUM = os.environ.get("BUILD_NUM", "0")
 
           def pad(b, page=PAGESIZE):
               rem = len(b) % page
@@ -180,7 +186,6 @@ jobs:
               cpio_bytes = gzip.decompress(rd) if rd[:2] == b"\x1f\x8b" else rd
 
               with tempfile.TemporaryDirectory() as tmp:
-                  # Extract existing ramdisk cpio
                   subprocess.run(["cpio", "-idm", "--quiet"], input=cpio_bytes, cwd=tmp, check=True)
                   mod_dst = os.path.join(tmp, "lib", "modules")
                   os.makedirs(mod_dst, exist_ok=True)
@@ -192,13 +197,11 @@ jobs:
                           shutil.copy2(os.path.join(staged_dir, fn), os.path.join(mod_dst, fn))
                           load_lines = [l.strip() for l in open(os.path.join(staged_dir, fn)) if l.strip()]
 
-                  # Write init.kalashnikov_modules.rc for ordered insmod on boot
                   rc_path = os.path.join(tmp, "init.kalashnikov_modules.rc")
                   with open(rc_path, "w") as f:
                       f.write("on init\n")
                       for ko in load_lines:
                           f.write(f"    insmod /lib/modules/{ko}\n")
-                  # Import it from init.recovery.mt6768.rc or init.rc if present
                   for rc_cand in ["init.recovery.mt6768.rc", "init.rc"]:
                       cand_path = os.path.join(tmp, rc_cand)
                       if os.path.exists(cand_path):
@@ -210,7 +213,6 @@ jobs:
                           print(f"Hooked {imp} in {rc_cand}")
                           break
 
-                  # Repack cpio (newc) and compress with XZ (crc32)
                   file_list = subprocess.check_output(["find", "."], cwd=tmp)
                   new_cpio = subprocess.check_output(
                       ["cpio", "-o", "-H", "newc", "--quiet"],
@@ -256,8 +258,8 @@ jobs:
           dtb = open("out/dts/x6831-mt6768.dtb", "rb").read()
 
           for label, gz_path, out_name in [
-              ("OrangeFox", "kernel_device_modules-6.6/.github/boot_base.img.gz", "pkg/images/boot-kalashnikov-ofox.img"),
-              ("TWRP", "kernel_device_modules-6.6/.github/twrp_base.img.gz", "pkg/images/boot-kalashnikov-twrp.img"),
+              ("OrangeFox", "kernel_device_modules-6.6/.github/boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-b{BUILD_NUM}.img"),
+              ("TWRP", "kernel_device_modules-6.6/.github/twrp_base.img.gz", f"pkg/images/boot-kalashnikov-twrp-b{BUILD_NUM}.img"),
           ]:
               if os.path.exists(gz_path):
                   rd = inject_modules_and_recompress(gz_path, "staged_ko")
@@ -269,6 +271,6 @@ jobs:
       - name: Upload Stage 6 images
         uses: actions/upload-artifact@v4
         with:
-          name: kalashnikov-6.6-stage6
+          name: kalashnikov-6.6-stage6-b${{ github.run_number }}
           path: pkg/images/
           retention-days: 14
