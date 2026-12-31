@@ -1,4 +1,4 @@
-name: Kalashnikov Check DRM BDG and MUSB
+name: Kalashnikov Check MUSB Init
 
 on:
   workflow_dispatch:
@@ -14,49 +14,32 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Inspect panel-txd-ili7807s and MT6382 BDG
+      - name: Read musb_hdrc module_init in usb/usb20
         run: |
           set +e
-          echo "=== 1. Check panel-txd-ili7807s wiring ==="
-          ls -lh drivers/gpu/drm/panel/panel-txd-ili7807s-vdo-90hz.c 2>&1 || true
-          grep -n "ILI7807S\|ili7807s" drivers/gpu/drm/panel/Kconfig drivers/gpu/drm/panel/Makefile 2>/dev/null || true
+          DIR="drivers/misc/mediatek/usb/usb20"
+          echo "=== 1. initcall / module_init references ==="
+          grep -rnE "module_init|subsys_initcall|late_initcall|fs_initcall|device_initcall|arch_initcall|postcore_initcall|musb_init" "$DIR" 2>/dev/null | head -n 60 || true
 
           echo ""
-          echo "=== 2. config MTK_MT6382_BDG Kconfig ==="
-          grep -nA 20 "^config MTK_MT6382_BDG" drivers/gpu/drm/mediatek/mediatek_v2/Kconfig 2>/dev/null || true
+          echo "=== 2. musb_core.c __init functions ==="
+          grep -nB 2 -A 40 "static int __init\|__init musb_" "$DIR/musb_core.c" 2>/dev/null | head -n 120 || true
 
           echo ""
-          echo "=== 3. mtk_disp_bdg in Makefile ==="
-          grep -n "mtk_disp_bdg\|MTK_MT6382_BDG" drivers/gpu/drm/mediatek/mediatek_v2/Makefile 2>/dev/null || true
+          echo "=== 3. musb_core.c platform_driver / probe ==="
+          grep -nB 1 -A 25 "musb_init(\|musb_driver\|mt_usb_driver" "$DIR/musb_core.c" 2>/dev/null | head -n 80 || true
 
           echo ""
-          echo "=== 4. EXPORT_SYMBOL check for BDG_set_cmdq_V2_DSI0 ==="
-          grep -n "EXPORT_SYMBOL.*BDG\|EXPORT_SYMBOL.*mt6382" drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_bdg.c 2>/dev/null || echo "NO EXPORT_SYMBOL found for BDG/mt6382"
+          echo "=== 4. usb20_host.c & musb_dr.c init ==="
+          for f in "$DIR/usb20_host.c" "$DIR/musb_dr.c" "$DIR/musb_gadget.c"; do
+            if [ -f "$f" ]; then
+              echo ">>> $f"
+              grep -nB 2 -A 25 "static int __init\|module_init\|late_initcall" "$f" 2>/dev/null | head -n 60 || true
+            fi
+          done
 
-          echo ""
-          echo "=== 5. Check mt6382 in configs ==="
-          grep -rn "MTK_MT6382_BDG\|DRM_PANEL_TXD_ILI7807S" arch/arm64/configs/ 2>/dev/null || echo "Not found in defconfigs"
-
-      - name: Inspect musb_hdrc module_init source
+      - name: Check BDG function definitions for EXPORT_SYMBOL
         run: |
           set +e
-          echo "=== 1. Locate musb_hdrc build rules ==="
-          grep -rn "musb_hdrc" drivers/misc/mediatek/ drivers/usb/ --include="Makefile" 2>/dev/null | head -n 40 || true
-
-          echo ""
-          echo "=== 2. Check module_init / late_initcall in MTK usb20 ==="
-          if [ -d drivers/misc/mediatek/usb20 ]; then
-            grep -rn "module_init\|subsys_initcall\|late_initcall\|fs_initcall" drivers/misc/mediatek/usb20/ 2>/dev/null | head -n 40 || true
-            echo "--- musb_core.c / mt_musb.c init context ---"
-            for f in $(grep -rl "module_init\|subsys_initcall" drivers/misc/mediatek/usb20/ 2>/dev/null | head -n 5); do
-              echo ">>> FILE: $f"
-              grep -nB 2 -A 35 "static int __init" "$f" 2>/dev/null | head -n 80 || true
-            done
-          else
-            echo "drivers/misc/mediatek/usb20 not found"
-            find drivers/misc/mediatek -maxdepth 3 -iname "*usb*" 2>/dev/null || true
-          fi
-
-          echo ""
-          echo "=== 3. Check musb_hdrc in configs ==="
-          grep -rn "CONFIG_USB_MUSB\|CONFIG_USB_MTK_HDRC" arch/arm64/configs/ 2>/dev/null | head -n 40 || true
+          echo "=== BDG/mt6382 symbols in mtk_disp_bdg.c ==="
+          grep -nE "^(void|int|unsigned int|bool) (BDG_|get_mt6382_|is_bdg_)" drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_bdg.c 2>/dev/null | head -n 40 || true
