@@ -1,0 +1,27 @@
+name: Kalashnikov-Check-SpiSlave
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-spi-slave:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Inspect spi_slave_drv Kconfig and Makefile
+        run: |
+          set -euo pipefail
+          echo "=== Files in drivers/misc/mediatek/spi_slave_drv ==="
+          ls -la drivers/misc/mediatek/spi_slave_drv/
+          echo "=== Kconfig ==="
+          cat drivers/misc/mediatek/spi_slave_drv/Kconfig 2>/dev/null || echo "NO Kconfig"
+          echo "=== Makefile ==="
+          cat drivers/misc/mediatek/spi_slave_drv/Makefile 2>/dev/null || echo "NO Makefile"
+          echo "=== Parent Makefile references ==="
+          grep -rn "spi_slave" drivers/misc/mediatek/Makefile drivers/misc/mediatek/Kconfig arch/arm64/configs/ 2>/dev/null || true
+          
