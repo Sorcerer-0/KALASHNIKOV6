@@ -60,7 +60,7 @@ jobs:
           github-token: ${{ github.token }}
           path: prev_artifact
 
-      - name: Recompile x6831-mt6768.dtb (compact bootargs to prevent LK CMDLINE overflow)
+      - name: Recompile x6831-mt6768.dtb (minimal bootargs to eliminate LK CMDLINE overflow)
         run: |
           set -e
           MOD_DIR="$PWD/kernel_device_modules-6.6"
@@ -78,7 +78,7 @@ jobs:
           #include "x6831-mt6768-full.dtsi"
 
           &chosen {
-              bootargs = "console=tty0 root=/dev/ram vmalloc=400M firmware_class.path=/vendor/firmware loop.max_part=7";
+              bootargs = "console=tty0 root=/dev/ram";
           };
           EOF
 
@@ -99,6 +99,8 @@ jobs:
             -o "$OUT/x6831-mt6768.dtb" \
             "$OUT/x6831-mt6768.pp.dts"
 
+          echo "=== Verified /chosen bootargs in compiled DTB ==="
+          dtc -I dtb -O dts "$OUT/x6831-mt6768.dtb" 2>/dev/null | grep -A 3 "chosen {"
           ls -lh "$OUT/x6831-mt6768.dtb"
 
       - name: Strip essential .ko modules, inject into ramdisk, and pack Header v2
@@ -149,7 +151,7 @@ jobs:
           OS_VERSION = 0x18000186            # 12.0.0 / 2024-06
           HEADER_SIZE = 1660
           BOARD = b"CY-X6831-V7520"
-          CMDLINE = b"bootopt=64S3,32N2,64N2 buildvariant=user"
+          CMDLINE = b"bootopt=64S3,32N2,64N2"
           BUILD_NUM = os.environ.get("BUILD_NUM", "0")
 
           def pad(b, page=PAGESIZE):
@@ -252,7 +254,7 @@ jobs:
               assert len(img) <= MAX_BOOT_SIZE, f"{out_path} too large: {len(img)} > {MAX_BOOT_SIZE}"
               with open(out_path, "wb") as f:
                   f.write(img)
-              print(f"Packed {os.path.basename(out_path)}: tags=0x{TAGS_ADDR:x} dtb=0x{DTB_ADDR:x} total={len(img)} bytes ({len(img)/1048576:.2f} MiB)")
+              print(f"Packed {os.path.basename(out_path)}: tags=0x{TAGS_ADDR:x} dtb=0x{DTB_ADDR:x} cmdline={CMDLINE!r} total={len(img)} bytes ({len(img)/1048576:.2f} MiB)")
 
           kernel = find_kernel_bytes("prev_artifact")
           dtb = open("out/dts/x6831-mt6768.dtb", "rb").read()
