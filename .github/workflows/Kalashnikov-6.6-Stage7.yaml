@@ -13,6 +13,18 @@ on:
         required: true
         default: "kalashnikov-kv66-ts9-v1"
         type: string
+      usb_mode:
+        description: "USB module set to inject (for isolating 12s screen-off)"
+        required: true
+        default: "tphy_musb"
+        type: choice
+        options:
+          - tphy_musb
+          - musb_only
+          - tphy_only
+          - extcon_only
+          - none
+          - all
 
 permissions:
   actions: read
@@ -55,7 +67,7 @@ jobs:
           echo "ts_tag=ts${TS_NUM}-v${VER_NUM}" >> "$GITHUB_OUTPUT"
           echo "release_tag=kalashnikov-ts${TS_NUM}-v${VER_NUM}" >> "$GITHUB_OUTPUT"
           echo "release_name=Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (v${VER_NUM})" >> "$GITHUB_OUTPUT"
-          echo "Latest release v=${MAX_V} -> Next: Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (v${VER_NUM})"
+          echo "Latest release v=${MAX_V} -> Next: Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (v${VER_NUM}) [usb_mode=${{ inputs.usb_mode }}]"
 
       - name: Install pack & strip tools
         run: |
@@ -87,28 +99,6 @@ jobs:
           run-id: ${{ inputs.artifact_run_id }}
           github-token: ${{ github.token }}
           path: prev_artifact
-
-      - name: Check modinfo for USB, DRM & Touch modules
-        run: |
-          set -e
-          for m in \
-            phy-mtk-tphy.ko \
-            musb_hdrc.ko \
-            musb_main.ko \
-            extcon-mtk-usb.ko \
-            mtu3.ko \
-            mediatek-drm.ko \
-            leds-mtk-disp.ko \
-            ilitek_i2c.ko; do
-            FP=$(find prev_artifact -name "$m" | head -n 1 || true)
-            if [ -n "$FP" ]; then
-              echo "=== $m ==="
-              modinfo -F depends "$FP" | sed 's/^/  depends: /' || true
-              modinfo -F alias "$FP" | grep "^of:" | head -n 10 | sed 's/^/  alias: /' || true
-            else
-              echo "=== $m (NOT FOUND) ==="
-            fi
-          done
 
       - name: Patch DTBO symbols (50/50), bind mmc0 to mtk-sd & compile DTB
         run: |
@@ -178,10 +168,11 @@ jobs:
 
           ls -lh "$OUT/x6831-mt6768.dtb"
 
-      - name: Inject proven MT6768 + DVFSRC + eMMC HS400 + USB MUSB .ko stack & pack Header v2
+      - name: Inject MT6768 + DVFSRC + eMMC HS400 + selectable USB .ko stack & pack Header v2
         env:
           VER: ${{ steps.ver.outputs.ver_tag }}
           TS_TAG: ${{ steps.ver.outputs.ts_tag }}
+          USB_MODE: ${{ inputs.usb_mode }}
         run: |
           set -e
           mkdir -p pkg/images staged_ko
@@ -264,12 +255,20 @@ jobs:
               "tcpc_rt1711h.ko",
               "mtk_pd_adapter.ko",
               "mtk_pd_charging.ko",
-              # USB UDC / PHY (MUSB for MT6768 x6831 ADB bringup)
-              "phy-mtk-tphy.ko",
-              "musb_hdrc.ko",
-              "musb_main.ko",
-              "extcon-mtk-usb.ko",
           ]
+
+          usb_mode = os.environ.get("USB_MODE", "tphy_musb")
+          usb_sets = {
+              "none": [],
+              "tphy_only": ["phy-mtk-tphy.ko"],
+              "musb_only": ["musb_hdrc.ko", "musb_main.ko"],
+              "extcon_only": ["extcon-mtk-usb.ko"],
+              "tphy_musb": ["phy-mtk-tphy.ko", "musb_hdrc.ko", "musb_main.ko"],
+              "all": ["phy-mtk-tphy.ko", "musb_hdrc.ko", "musb_main.ko", "extcon-mtk-usb.ko"],
+          }
+          selected_usb = usb_sets.get(usb_mode, [])
+          print(f"USB_MODE={usb_mode} -> adding USB modules: {selected_usb}")
+          target_order.extend(selected_usb)
 
           exclude_patterns = [
               r"mtk-mmc",
@@ -520,9 +519,10 @@ jobs:
           # ${REL_NAME}
 
           - **Source artifact:** \`${{ inputs.artifact_name }}\` (run \`${{ inputs.artifact_run_id }}\`)
+          - **USB mode:** \`${{ inputs.usb_mode }}\`
           - **Changes in ${VER_TAG} (TS 12):**
-            - Added MT6768 USB MUSB/PHY/extcon stack (\`phy-mtk-tphy.ko\`, \`musb_hdrc.ko\`, \`musb_main.ko\`, \`extcon-mtk-usb.ko\`) for live ADB bringup
-            - Added \`modinfo\` dependency & OF alias check for USB, DRM, and \`ilitek_i2c.ko\`
+            - Added selectable \`usb_mode\` input to isolate the 12s screen-off regression from \`v57\`
+            - Default \`tphy_musb\` drops \`extcon-mtk-usb.ko\` while keeping \`phy-mtk-tphy.ko\`, \`musb_hdrc.ko\`, \`musb_main.ko\`
             - Kept strict auto-sequential \`v\` numbering (\`max(existing releases) + 1\`)
           - **Files:** \`boot-kalashnikov-ofox-${TS_TAG}.img\`, \`boot-kalashnikov-twrp-${TS_TAG}.img\`, \`x6831-mt6768-${TS_TAG}.dtb\`
           EOF
