@@ -62,7 +62,7 @@ jobs:
           github-token: ${{ github.token }}
           path: prev_artifact
 
-      - name: Patch DTBO symbols (50/50), force mmc0 okay & compile DTB
+      - name: Patch DTBO symbols (50/50), bind mmc0 to mtk-sd & compile DTB
         run: |
           set -e
           MOD_DIR="$PWD/kernel_device_modules-6.6"
@@ -83,8 +83,10 @@ jobs:
               bootargs = "console=tty0 root=/dev/ram";
           };
 
+          /* mtk-sd.ko has no "mediatek,mt6768-mmc" entry; fallback to "mediatek,mt6779-mmc" */
           &mmc0 {
               status = "okay";
+              compatible = "mediatek,mt6768-mmc", "mediatek,mt6779-mmc";
           };
 
           &mt6358regulator {
@@ -128,31 +130,9 @@ jobs:
 
           ls -lh "$OUT/x6831-mt6768.dtb"
 
-      - name: Audit eMMC/clk/pinctrl/regulator config & mmc0 DT node
+      - name: Verify compiled mmc@11230000 node
         run: |
           set -e
-          echo "=== CONFIG AUDIT (prev_artifact .config) ==="
-          CFG=$(find prev_artifact -name ".config" | head -n1 || true)
-          if [ -n "$CFG" ]; then
-            echo "Found config: $CFG"
-            grep -E "CONFIG_(MMC|COMMON_CLK_MT6768|COMMON_CLK_MEDIATEK|PINCTRL_MT6768|PINCTRL_MTK|REGULATOR_MT6358|MFD_MT6397|MFD_MT6358|MTK_PMIC_WRAP|MTK_DVFSRC)" "$CFG" || true
-          else
-            echo "WARN: No .config found in prev_artifact"
-          fi
-
-          echo "=== MODINFO AUDIT (mtk-sd.ko & cqhci.ko) ==="
-          for name in mtk-sd.ko cqhci.ko; do
-            F=$(find prev_artifact -name "$name" | head -n1 || true)
-            if [ -n "$F" ]; then
-              echo "--- $F ---"
-              modinfo -F depends "$F" | sed 's/^/  depends: /'
-              modinfo -F alias "$F" | sed 's/^/  alias: /'
-            else
-              echo "MISSING: $name"
-            fi
-          done
-
-          echo "=== DTB AUDIT (mmc@11230000) ==="
           dtc -I dtb -O dts out/dts/x6831-mt6768.dtb 2>/dev/null | \
             python3 -c '
           import sys, re
@@ -193,9 +173,8 @@ jobs:
               "scpsys_dummy",
               # Missing symbol in v12: Unknown symbol gpio_dump_regs_range (err -2)
               "i2c_mt65xx",
-              # Noisy log spam in v12/v13 (not needed for eMMC mount)
+              # Noisy vmalloc warning / ioremap_wc failed (not needed for eMMC)
               "log_store",
-              "mrdump",
               # Non-MT6768 / FF-A / UFS / heavy debug/display modules
               "ffa_v11",
               "mcDrvModule_ffa",
@@ -250,7 +229,7 @@ jobs:
               except Exception:
                   return set()
 
-          # 2. Strictly minimal boot + MT6768 power/clk/pinctrl/PMIC + eMMC/MSDC seed list
+          # 2. Minimal boot + MT6768 power/clk/pinctrl/PMIC + mrdump (needed by blocktag) + eMMC/MSDC
           seed_patterns = [
               r"^aee_aed$",
               r"^clk_common$",
@@ -266,6 +245,7 @@ jobs:
               r"^nvmem_mt635x_efuse$",
               r"^mtk_wdt$",
               r"^bootprof$",
+              r"^mrdump$",
               # eMMC / MSDC host controller
               r"^cqhci$",
               r"^mtk_sd$",
@@ -508,14 +488,13 @@ jobs:
           cat > pkg/RELEASE_NOTES.md << EOF
           # Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (${VER})
 
-          ## R13 (v13) Result
-          - All minimal boot/eMMC \`.ko\` modules loaded with **zero** errors/crashes (\`initrd: 14420K\`).
-          - \`first_stage_init\` completed the full 10s \`BlockDevInitializer\` wait, but \`11230000.mmc\` never printed a probe or deferred-probe line.
+          ## Root Cause Found in v14 Audit & R14
+          - \`mtk-sd.ko\` has **no** \`mediatek,mt6768-mmc\` alias in its \`of_device_id\` table (it supports \`mediatek,mt6779-mmc\`, \`mediatek,mt8183-mmc\`, etc.), so \`11230000.mmc\` never bound to \`mtk-sd.ko\`!
+          - Removing \`mrdump\` in v14 triggered \`blocktag: Unknown symbol mrdump_set_extra_dump (err -2)\`.
 
-          ## Changes in TS ${TS_NUM} (${VER})
-          - Explicitly forced \`&mmc0 { status = "okay"; };\` in \`x6831-mt6768.dts\`.
-          - Excluded \`mrdump\` to remove ~100 lines of \`mrdump_ka_work_func\` spam from \`console-ramoops-0\`.
-          - Added \`Audit eMMC/clk/pinctrl/regulator config & mmc0 DT node\` step to inspect Stage 4 \`.config\`, \`mtk-sd.ko\`/\`cqhci.ko\` \`modinfo\`, and compiled \`mmc@11230000\` node.
+          ## Fixes in TS ${TS_NUM} (${VER})
+          - Added fallback compatible string: \`compatible = "mediatek,mt6768-mmc", "mediatek,mt6779-mmc";\` on \`&mmc0\`.
+          - Restored \`mrdump\` so \`blocktag\` -> \`cqhci\` -> \`mtk-sd\` load cleanly together.
 
           ## Safety Notes
           - Keep a backup of your working \`boot_a.img\` before flashing.
