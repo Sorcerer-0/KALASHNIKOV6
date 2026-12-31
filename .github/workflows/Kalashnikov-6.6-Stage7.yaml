@@ -88,15 +88,27 @@ jobs:
           github-token: ${{ github.token }}
           path: prev_artifact
 
-      - name: List available USB / Display / Touch .ko modules in Stage 7
+      - name: Check modinfo for USB, DRM & Touch modules
         run: |
           set -e
-          echo "=== USB / UDC / PHY ==="
-          find prev_artifact -name "*.ko" | grep -iE "usb|musb|mtu3|tphy|udc|ssusb|gadget" | sort || true
-          echo "=== Display / DRM / Panel / Backlight ==="
-          find prev_artifact -name "*.ko" | grep -iE "drm|disp|panel|lcm|backlight|pwm|leds|mipi|dsi|ged|mtk_fb" | sort || true
-          echo "=== Touch ==="
-          find prev_artifact -name "*.ko" | grep -iE "ilitek|touch|fts|gt9|goodix" | sort || true
+          for m in \
+            phy-mtk-tphy.ko \
+            musb_hdrc.ko \
+            musb_main.ko \
+            extcon-mtk-usb.ko \
+            mtu3.ko \
+            mediatek-drm.ko \
+            leds-mtk-disp.ko \
+            ilitek_i2c.ko; do
+            FP=$(find prev_artifact -name "$m" | head -n 1 || true)
+            if [ -n "$FP" ]; then
+              echo "=== $m ==="
+              modinfo -F depends "$FP" | sed 's/^/  depends: /' || true
+              modinfo -F alias "$FP" | grep "^of:" | head -n 10 | sed 's/^/  alias: /' || true
+            else
+              echo "=== $m (NOT FOUND) ==="
+            fi
+          done
 
       - name: Patch DTBO symbols (50/50), bind mmc0 to mtk-sd & compile DTB
         run: |
@@ -166,7 +178,7 @@ jobs:
 
           ls -lh "$OUT/x6831-mt6768.dtb"
 
-      - name: Inject proven MT6768 + DVFSRC + eMMC HS400 .ko stack & pack Header v2
+      - name: Inject proven MT6768 + DVFSRC + eMMC HS400 + USB MUSB .ko stack & pack Header v2
         env:
           VER: ${{ steps.ver.outputs.ver_tag }}
           TS_TAG: ${{ steps.ver.outputs.ts_tag }}
@@ -252,6 +264,11 @@ jobs:
               "tcpc_rt1711h.ko",
               "mtk_pd_adapter.ko",
               "mtk_pd_charging.ko",
+              # USB UDC / PHY (MUSB for MT6768 x6831 ADB bringup)
+              "phy-mtk-tphy.ko",
+              "musb_hdrc.ko",
+              "musb_main.ko",
+              "extcon-mtk-usb.ko",
           ]
 
           exclude_patterns = [
@@ -504,9 +521,9 @@ jobs:
 
           - **Source artifact:** \`${{ inputs.artifact_name }}\` (run \`${{ inputs.artifact_run_id }}\`)
           - **Changes in ${VER_TAG} (TS 12):**
-            - Replaced manual \`VER_OFFSET\` with strict auto-sequential \`v\` numbering (\`max(existing releases) + 1\`)
-            - Removed invalid \`regulator_ignore_unused\` kernel param (kept \`clk_ignore_unused pd_ignore_unused enforcing=0 androidboot.selinux=permissive\`)
-            - Added CI diagnostic listing all USB/UDC/PHY, Display/DRM/Panel/Backlight, and Touch \`.ko\` modules available in Stage 7
+            - Added MT6768 USB MUSB/PHY/extcon stack (\`phy-mtk-tphy.ko\`, \`musb_hdrc.ko\`, \`musb_main.ko\`, \`extcon-mtk-usb.ko\`) for live ADB bringup
+            - Added \`modinfo\` dependency & OF alias check for USB, DRM, and \`ilitek_i2c.ko\`
+            - Kept strict auto-sequential \`v\` numbering (\`max(existing releases) + 1\`)
           - **Files:** \`boot-kalashnikov-ofox-${TS_TAG}.img\`, \`boot-kalashnikov-twrp-${TS_TAG}.img\`, \`x6831-mt6768-${TS_TAG}.dtb\`
           EOF
 
