@@ -20,7 +20,7 @@ permissions:
 
 env:
   TS_NUM: "11"
-  VER_OFFSET: "22" # run #8 -> v30 (v never resets)
+  VER_OFFSET: "22" # run #9 -> v31 (TS stays 11, v never resets)
 
 jobs:
   pre-boot-pack:
@@ -143,7 +143,7 @@ jobs:
 
           ls -lh "$OUT/x6831-mt6768.dtb"
 
-      - name: Inject clean MT6768 + eMMC HS400 (cqhci + mtk-sd) .ko stack & pack Header v2
+      - name: Inject MT6768 + DVFSRC + eMMC HS400 (cqhci + mtk-sd) .ko stack & pack Header v2
         env:
           VER: ${{ steps.ver.outputs.ver_tag }}
           TS_TAG: ${{ steps.ver.outputs.ts_tag }}
@@ -183,7 +183,7 @@ jobs:
           print(f"Kernel: {kernel_img} ({os.path.getsize(kernel_img)} bytes)")
           print(f"Available .ko in artifact: {len(ko_map)}")
 
-          # Proven MT6768/x6831 stack: cqhci + mtk-sd (NO mtk-mmc.ko which conflicts with GKI cqhci.ko!)
+          # Proven R22 HS400 + R30 RTC/keys/charger stack (DVFSRC/EMI/SMI right before cqhci + mtk-sd)
           target_order = [
               "aee_aed.ko",
               "clk-common.ko",
@@ -207,9 +207,20 @@ jobs:
               "mtk_wdt.ko",
               "bootprof.ko",
               "mrdump.ko",
+              # DVFSRC / EMI / SMI bus rails (required for R22 mmc0 HS400 bringup!)
+              "mtk-dvfsrc.ko",
+              "mtk-dvfsrc-regulator.ko",
+              "mtk-dvfsrc-helper.ko",
+              "mtk-dvfsrc-start.ko",
+              "emi.ko",
+              "mtk-emi.ko",
+              "mtk-emibus-icc.ko",
+              "mtk-smi.ko",
+              # eMMC HS400 (GKI cqhci + mtk-sd)
               "cqhci.ko",
               "mtk-sd.ko",
               "blocktag.ko",
+              # Battery / Charger / Type-C
               "pmic_lbat_service.ko",
               "mt6358_battery.ko",
               "mtk_charger_algorithm_class.ko",
@@ -227,16 +238,15 @@ jobs:
 
           exclude_patterns = [
               r"mtk-mmc",         # conflicts with GKI cqhci.ko + needs mmc_rpmb_register
-              r"scpsys[-_]dummy",
-              r"ffa",
+              r"scpsys[-_]dummy", # duplicates init_scp from mtk_scpsys
+              r"ffa",             # un-recorded module ffa_v11 / trustonic
               r"mcDrvModule",
-              r"ufs",
+              r"ufs",             # x6831 is eMMC, not UFS
               r"ise_lpm",
               r"mtk-ise",
               r"rpmb",
-              r"smi[-_]dbg",
+              r"smi[-_]dbg",      # noisy shutdown hook
               r"dramc",
-              r"dvfsrc",
               r"mmdvfs",
               r"mt6761",
               r"mt6765",
@@ -322,6 +332,7 @@ jobs:
               print(f"  {fn} ({sz}K)")
 
           assert not any("mtk-mmc" in m for m in ordered), "mtk-mmc leaked!"
+          assert not any("scpsys-dummy" in m or "scpsys_dummy" in m for m in ordered), "scpsys-dummy leaked!"
 
           dep_lines = []
           for fn in ordered:
@@ -475,11 +486,11 @@ jobs:
           cat > pkg/RELEASE_NOTES.md << EOF
           # ${REL_NAME}
 
-          - **Verified in R29:** \`mt6397-rtc\` (\`rtc0\` + system clock) and \`mtk-pmic-keys\` (\`input0\`) work cleanly
           - **Source artifact:** \`${{ inputs.artifact_name }}\` (run \`${{ inputs.artifact_run_id }}\`)
-          - **Changes in ${VER_TAG}:**
-            - Excluded \`mtk-mmc*\` (fixes \`Unknown symbol mmc_rpmb_register\` and \`disagrees about version of symbol cqhci_init/irq/deactivate\` seen in R29 at \`3.779s\`)
-            - Kept clean \`cqhci.ko\` + \`mtk-sd.ko\` HS400 stack alongside proven RTC, PMIC keys, charger/battery/TCPC modules
+          - **Changes in ${VER_TAG} (keeping TS 11):**
+            - Restored \`mtk-dvfsrc.ko\`, \`mtk-dvfsrc-regulator.ko\`, \`mtk-dvfsrc-helper.ko\`, \`mtk-dvfsrc-start.ko\`, \`emi.ko\`, \`mtk-emi.ko\`, \`mtk-emibus-icc.ko\`, and \`mtk-smi.ko\` **right before \`cqhci.ko\` + \`mtk-sd.ko\`** (the exact block that triggered \`CQHCI version 5.10\` and eMMC HS400 in R22)
+            - Kept verified R30 wins: \`mt6397-rtc\` (\`rtc0\`), \`mtk-pmic-keys\` (\`input0\`), \`mtk_charger\`, \`tcpc_rt1711h\`, and \`mtk_pd\`
+            - Excluded \`mtk-mmc*\`, \`scpsys-dummy\`, \`ffa\`, \`mcDrvModule\`, \`ufs\`, \`ise_lpm\`, \`rpmb\`, \`smi-dbg\`, \`dramc\`, \`mmdvfs\`, and wrong-SoC/PMIC modules
             - Kept \`--repo "\${GITHUB_REPOSITORY}"\`, \`.github/boot_base.img.gz\` + \`twrp_base.img.gz\`, duplicate-symbol guard, and \`<= 32.00 MiB\` Header v2 limit
           - **Files:** \`boot-kalashnikov-ofox-${TS_TAG}.img\`, \`boot-kalashnikov-twrp-${TS_TAG}.img\`, \`x6831-mt6768-${TS_TAG}.dtb\`
           EOF
@@ -500,3 +511,4 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --title "${{ steps.ver.outputs.release_name }}" \
             --notes-file pkg/RELEASE_NOTES.md
+
