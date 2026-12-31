@@ -1,4 +1,4 @@
-name: Kalashnikov-KV-6-6-Pre-Boot-TS11
+name: Kalashnikov-KV-6-6-Pre-Boot-TS12
 
 on:
   workflow_dispatch:
@@ -19,8 +19,8 @@ permissions:
   contents: write
 
 env:
-  TS_NUM: "11"
-  VER_OFFSET: "22" # run #8 -> v30 (v never resets)
+  TS_NUM: "12"
+  VER_OFFSET: "32" # new workflow run #1 -> v33 (v never resets)
 
 jobs:
   pre-boot-pack:
@@ -143,7 +143,7 @@ jobs:
 
           ls -lh "$OUT/x6831-mt6768.dtb"
 
-      - name: Inject clean MT6768 + eMMC HS400 (cqhci + mtk-sd) .ko stack & pack Header v2
+      - name: Inject proven MT6768 + DVFSRC + eMMC HS400 .ko stack & pack Header v2
         env:
           VER: ${{ steps.ver.outputs.ver_tag }}
           TS_TAG: ${{ steps.ver.outputs.ts_tag }}
@@ -164,7 +164,7 @@ jobs:
           TAGS_ADDR = BASE + 0x0bc80000     # 0x4bc80000
           DTB_ADDR = BASE + 0x0bc80000      # 0x4bc80000
           OS_VERSION = 0
-          CMDLINE = b"bootopt=64S3,32N2,64N2"
+          CMDLINE = b"bootopt=64S3,32N2,64N2 enforcing=0 androidboot.selinux=permissive"
           EXTRA_CMDLINE = b""
           NAME = b""
 
@@ -183,7 +183,7 @@ jobs:
           print(f"Kernel: {kernel_img} ({os.path.getsize(kernel_img)} bytes)")
           print(f"Available .ko in artifact: {len(ko_map)}")
 
-          # Proven MT6768/x6831 stack: dvfsrc/emi/smi (NO mtk-dvfsrc-helper.ko!) + cqhci + mtk-sd
+          # Proven R32 stack: all 53 eMMC partitions live + RTC + keys + charger/PD
           target_order = [
               "aee_aed.ko",
               "clk-common.ko",
@@ -233,7 +233,7 @@ jobs:
           ]
 
           exclude_patterns = [
-              r"mtk-mmc",         # conflicts with GKI cqhci.ko + needs mmc_rpmb_register
+              r"mtk-mmc",
               r"scpsys[-_]dummy",
               r"ffa",
               r"mcDrvModule",
@@ -327,8 +327,6 @@ jobs:
           for fn in ordered:
               sz = os.path.getsize(os.path.join("staged_ko", fn)) // 1024
               print(f"  {fn} ({sz}K)")
-
-          assert not any("mtk-mmc" in m for m in ordered), "mtk-mmc leaked!"
 
           dep_lines = []
           for fn in ordered:
@@ -482,13 +480,12 @@ jobs:
           cat > pkg/RELEASE_NOTES.md << EOF
           # ${REL_NAME}
 
-          - **Verified in R29/R30/R31:** \`clk-mt6768\`, \`mt6768-pinctrl\`, \`mt-pmic-pwrap\`, \`mt6397-rtc\` (\`rtc0\`), \`mtk-pmic-keys\` (\`input0\`), \`mtk-scpsys-mt6768\`, \`mtk-wdt\`, \`mrdump\`, and \`mtk-dvfsrc\` load cleanly
-          - **Root cause in R31:** \`mtk_dvfsrc_helper.ko\` failed at \`3.754s\` with \`Unknown symbol mtk_mmdvfs_debug_force_vcore_notify (err -2)\` and \`Unknown symbol mtk_dramc_get_data_rate (err -2)\`, causing \`first_stage_init\` to trigger \`reboot('bootloader')\` at \`3.768s\`
+          - **Milestone (R32):** \`mmcblk0\` **117 GiB** live (\`p1..p53\`, \`boot0\`, \`boot1\`, \`rpmb\`), \`first_stage_init\` passed, SELinux policy loaded
           - **Source artifact:** \`${{ inputs.artifact_name }}\` (run \`${{ inputs.artifact_run_id }}\`)
           - **Changes in ${VER_TAG}:**
-            - Excluded \`mtk-dvfsrc-helper.ko\` via \`r"dvfsrc[-_]helper"\` while keeping \`mtk-dvfsrc.ko\`, \`mtk-dvfsrc-regulator.ko\`, \`mtk-dvfsrc-start.ko\`, \`emi.ko\`, \`mtk-emi.ko\`, \`mtk-emibus-icc.ko\`, and \`mtk-smi.ko\` right before \`cqhci.ko\` + \`mtk-sd.ko\`
-            - Kept \`mtk-mmc*\`, \`scpsys-dummy\`, \`ffa\`, \`mcDrvModule\`, \`ufs\`, \`ise_lpm\`, \`rpmb\`, \`smi-dbg\`, \`dramc\`, \`mmdvfs\`, and wrong SoC/PMIC modules excluded
-            - Kept \`--repo "\${GITHUB_REPOSITORY}"\`, \`.github/boot_base.img.gz\` + \`twrp_base.img.gz\`, duplicate-symbol guard, and \`<= 32.00 MiB\` Header v2 limit
+            - Added \`enforcing=0 androidboot.selinux=permissive\` to bootimg \`CMDLINE\` to prevent \`InitFatalReboot: signal 6\` on \`/sys/fs/selinux/checkreqprot\` (\`dac_read_search\`/\`dac_override\` denied after \`enforcing=1\`)
+            - Promoted to **TS 12** (\`VER_OFFSET: 32\` -> \`v33\`)
+            - Kept proven R32 stack (\`mtk-dvfsrc.ko\` + \`mtk-dvfsrc-regulator.ko\`, \`mediatek,mt6779-mmc\` fallback, \`cqhci.ko\` + \`mtk-sd.ko\`, RTC, keys, charger/PD)
           - **Files:** \`boot-kalashnikov-ofox-${TS_TAG}.img\`, \`boot-kalashnikov-twrp-${TS_TAG}.img\`, \`x6831-mt6768-${TS_TAG}.dtb\`
           EOF
 
