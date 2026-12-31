@@ -1,4 +1,4 @@
-name: Kalashnikov Check MUSB Entry
+name: Kalashnikov Check USB DT and Probe
 
 on:
   workflow_dispatch:
@@ -14,25 +14,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Inspect usb20 Makefile, musb_main/musb.c and module_platform_driver
+      - name: Check usb0 DT node and musb_core probe
         run: |
           set +e
-          DIR="drivers/misc/mediatek/usb/usb20"
-          echo "=== 1. usb20/Makefile ==="
-          cat "$DIR/Makefile"
+          echo "=== 1. usb0@11200000 in mt6768.dts ==="
+          grep -nB 2 -A 30 "usb0@11200000\|mediatek,mt6768-usb20" arch/arm64/boot/dts/mediatek/mt6768.dts 2>/dev/null || true
 
           echo ""
-          echo "=== 2. Any module_platform_driver / init_module / of_device_id in usb20 ==="
-          grep -rnE "module_platform_driver|module_driver|init_module|of_device_id|platform_driver_register" "$DIR" 2>/dev/null || true
+          echo "=== 2. usb references in x6831-mt6768-full.dtsi ==="
+          grep -nB 1 -A 15 "usb0\|mt6768-usb20\|&usb" arch/arm64/boot/dts/mediatek/x6831-mt6768-full.dtsi 2>/dev/null || true
 
           echo ""
-          echo "=== 3. musb_main/musb.c ==="
-          if [ -f "$DIR/musb_main/musb.c" ]; then
-            cat -n "$DIR/musb_main/musb.c"
-          else
-            echo "musb_main/musb.c not found"
-          fi
-
-          echo ""
-          echo "=== 4. Tail of musb_core.c ==="
-          tail -n 60 "$DIR/musb_core.c"
+          echo "=== 3. musb_probe in musb_core.c ==="
+          grep -nB 1 -A 60 "^static int musb_probe(" drivers/misc/mediatek/usb/usb20/musb_core.c 2>/dev/null || true
