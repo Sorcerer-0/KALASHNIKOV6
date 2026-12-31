@@ -1,4 +1,4 @@
-name: Kalashnikov-pre-boot-stage-6
+name: Kalashnikov-KV-6-6-Pre-Boot-TS7
 
 on:
   workflow_dispatch:
@@ -17,6 +17,9 @@ on:
 permissions:
   actions: read
   contents: write
+
+env:
+  TS_NUM: "7"
 
 jobs:
   pre-boot-stage6:
@@ -121,13 +124,14 @@ jobs:
 
           ls -lh "$OUT/x6831-mt6768.dtb"
 
-      - name: Auto-resolve storage/boot/recovery .ko + deps, generate modules.dep, pack Header v2
+      - name: Auto-resolve .ko + deps, fix relative modules.dep, pack Header v2
         env:
-          VER: v6.6.${{ github.run_number }}
+          VER: v${{ github.run_number }}
+          TS_TAG: ts${{ env.TS_NUM }}-v${{ github.run_number }}
         run: |
           set -e
           mkdir -p pkg/images staged_ko
-          cp out/dts/x6831-mt6768.dtb "pkg/images/x6831-mt6768-${VER}.dtb"
+          cp out/dts/x6831-mt6768.dtb "pkg/images/x6831-mt6768-${TS_TAG}.dtb"
 
           python3 - << 'PYEOF'
           import gzip, os, re, shutil, struct, subprocess, tempfile
@@ -144,7 +148,7 @@ jobs:
           HEADER_SIZE = 1660
           BOARD = b""
           CMDLINE = b"bootopt=64S3,32N2,64N2"
-          VER = os.environ.get("VER", "v6.6.0")
+          TS_TAG = os.environ.get("TS_TAG", "ts7-v0")
 
           # 1. Index all .ko files inside prev_artifact
           ko_map = {}
@@ -155,8 +159,7 @@ jobs:
                       ko_map[mod_name] = os.path.join(dp, fn)
           print(f"Indexed {len(ko_map)} .ko modules from prev_artifact")
 
-          # Show storage/clock/pinctrl/pmic candidates for debugging
-          for kw in ["msdc", "mtk_sd", "mmc", "cqhci", "mt6768", "pinctrl", "pwrap", "mt6358", "regulator", "musb", "usb"]:
+          for kw in ["msdc", "mtk_sd", "mmc", "cqhci", "mt6768", "pinctrl", "pwrap", "mt6358", "regulator", "aee"]:
               matches = sorted([k for k in ko_map if kw in k])
               if matches:
                   print(f"  MATCH [{kw}] ({len(matches)}): {', '.join(matches[:20])}")
@@ -175,9 +178,8 @@ jobs:
               except Exception:
                   return []
 
-          # 2. Seed list: core boot + storage (eMMC/MSDC) + clocks + pinctrl + PMIC + charger + touch
+          # 2. Seed list: clocks/power/pinctrl/pmic-wrap/mt6358 + eMMC/MSDC + charger + touch
           seed_patterns = [
-              # Clock / power / pinctrl / pmic-wrap / regulator (required before eMMC!)
               r"^clk_common$",
               r"^clk_mt6768",
               r"^clk_bringup$",
@@ -191,7 +193,7 @@ jobs:
               r"^mtk_wdt$",
               r"^nvmem_mt635",
               r"^mtk_devinfo$",
-              # eMMC / MSDC storage!
+              # eMMC / MSDC storage
               r"^mtk_sd$",
               r"^cqhci$",
               r"^mmc_",
@@ -199,9 +201,10 @@ jobs:
               r"^mtk_mmc",
               r"^mtk_boot",
               r"^bootprof$",
+              r"^aee_aed$",
               r"^aee_",
               r"^log_store$",
-              # I2C / USB / Charger / Battery / Touch
+              # I2C / Charger / Battery / Touch
               r"^i2c_mt65xx$",
               r"^mtk_charger_algorithm_class$",
               r"^mtk_charger_framework$",
@@ -244,13 +247,14 @@ jobs:
 
           print(f"Resolved {len(order)} modules (seeds + recursive depends)")
 
-          # 4. Copy + strip debug symbols into staged_ko and generate modules.dep / modules.alias / modules.load
+          # 4. Copy + strip debug symbols into staged_ko and generate Android libmodprobe-compatible metadata
           staged_dir = "staged_ko"
           total_bytes = 0
           kept = []
           for m in order:
               src = ko_map[m]
               fn = os.path.basename(src)
+              assert fn.endswith(".ko") and "/" not in fn, f"Bad module filename: {fn}"
               dst = os.path.join(staged_dir, fn)
               shutil.copy2(src, dst)
               subprocess.run(["llvm-strip", "--strip-debug", dst], check=False)
@@ -260,14 +264,23 @@ jobs:
           print(f"Total stripped .ko size: {total_bytes / 1048576:.2f} MiB ({len(kept)} files)")
 
           fn_by_mod = {m: fn for m, fn, _, _ in kept}
-          with open(os.path.join(staged_dir, "modules.load"), "w") as f:
-              for m, fn, _, _ in kept:
-                  f.write(f"{fn}\n")
 
+          # modules.load & modules.load.recovery: bare filenames ONLY (no /lib/modules/ prefix)
+          load_content = "".join(f"{fn}\n" for _, fn, _, _ in kept)
+          for load_name in ("modules.load", "modules.load.recovery"):
+              with open(os.path.join(staged_dir, load_name), "w") as f:
+                  f.write(load_content)
+
+          # modules.dep: RELATIVE filenames ONLY (required by Android libmodprobe!)
+          dep_lines = []
+          for m, fn, _, _ in kept:
+              dfiles = [fn_by_mod[d] for d in deps_map.get(m, []) if d in fn_by_mod]
+              if dfiles:
+                  dep_lines.append(f"{fn}: {' '.join(dfiles)}\n")
+              else:
+                  dep_lines.append(f"{fn}:\n")
           with open(os.path.join(staged_dir, "modules.dep"), "w") as f:
-              for m, fn, _, _ in kept:
-                  dfiles = [f"/lib/modules/{fn_by_mod[d]}" for d in deps_map.get(m, []) if d in fn_by_mod]
-                  f.write(f"/lib/modules/{fn}: {' '.join(dfiles)}\n")
+              f.writelines(dep_lines)
 
           with open(os.path.join(staged_dir, "modules.alias"), "w") as f:
               for m, fn, dst, _ in kept:
@@ -276,10 +289,22 @@ jobs:
 
           with open(os.path.join(staged_dir, "modules.softdep"), "w") as f:
               pass
+          with open(os.path.join(staged_dir, "modules.blocklist"), "w") as f:
+              pass
 
-          print("=== First 40 modules in modules.load ===")
-          for m, fn, _, sz in kept[:40]:
+          # Sanity checks so "malformed module name: /lib/modules/" can never recur
+          for check_name in ("modules.load", "modules.load.recovery", "modules.dep"):
+              txt = open(os.path.join(staged_dir, check_name)).read()
+              assert "/lib/modules/" not in txt, f"ERROR: /lib/modules/ found in {check_name}!"
+              for ln in txt.splitlines():
+                  assert ln.strip(), f"ERROR: blank line in {check_name}!"
+
+          print("=== modules.load (all) ===")
+          for m, fn, _, sz in kept:
               print(f"  {fn} ({sz//1024}K)")
+          print("=== modules.dep (first 30) ===")
+          for ln in dep_lines[:30]:
+              print("  " + ln.strip())
 
           def pad(b, page=PAGESIZE):
               rem = len(b) % page
@@ -320,10 +345,19 @@ jobs:
               with tempfile.TemporaryDirectory() as tmp:
                   subprocess.run(["cpio", "-idm", "--quiet"], input=cpio_bytes, cwd=tmp, check=True)
                   mod_dst = os.path.join(tmp, "lib", "modules")
+                  if os.path.isdir(mod_dst):
+                      existing = sorted(os.listdir(mod_dst))
+                      print(f"Existing files in {os.path.basename(gz_path)} lib/modules ({len(existing)}): {', '.join(existing[:20])}")
+                      for old_meta in ("modules.load", "modules.load.recovery", "modules.dep", "modules.alias", "modules.softdep", "modules.blocklist"):
+                          old_p = os.path.join(mod_dst, old_meta)
+                          if os.path.exists(old_p):
+                              old_txt = open(old_p, "r", errors="ignore").read().strip().splitlines()
+                              print(f"  OLD {old_meta} ({len(old_txt)} lines): {old_txt[:5]}")
                   os.makedirs(mod_dst, exist_ok=True)
-                  load_lines = []
+
                   for fn in sorted(os.listdir(staged_dir)):
                       shutil.copy2(os.path.join(staged_dir, fn), os.path.join(mod_dst, fn))
+
                   load_lines = [l.strip() for l in open(os.path.join(staged_dir, "modules.load")) if l.strip()]
 
                   rc_path = os.path.join(tmp, "init.kalashnikov_modules.rc")
@@ -353,7 +387,7 @@ jobs:
                       ["xz", "--check=crc32", "-6", "-T0", "-c"],
                       input=new_cpio,
                   )
-                  print(f"Ramdisk injected ({len(load_lines)} ko + modules.dep/alias) & XZ-packed: {len(rd)} -> {len(xz_rd)} bytes")
+                  print(f"Ramdisk injected ({len(load_lines)} ko + relative modules.dep/alias) & XZ-packed: {len(rd)} -> {len(xz_rd)} bytes")
                   return xz_rd
 
           def pack_v2(kernel_bytes, ramdisk_bytes, dtb_bytes, out_path):
@@ -388,8 +422,8 @@ jobs:
           dtb_table = wrap_dt_table(fdt)
 
           bases = [
-              ("boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-{VER}.img"),
-              ("twrp_base.img.gz", f"pkg/images/boot-kalashnikov-twrp-{VER}.img"),
+              ("boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-{TS_TAG}.img"),
+              ("twrp_base.img.gz", f"pkg/images/boot-kalashnikov-twrp-{TS_TAG}.img"),
           ]
           for base_name, out_path in bases:
               matches = [
@@ -406,24 +440,28 @@ jobs:
 
       - name: Generate Release Notes & CHANGELOG
         env:
-          VER: v6.6.${{ github.run_number }}
+          VER: v${{ github.run_number }}
+          TS_NUM: ${{ env.TS_NUM }}
           SRC_RUN_ID: ${{ inputs.artifact_run_id }}
         run: |
           cat > pkg/RELEASE_NOTES.md << EOF
-          # Kalashnikov 6.6 Pre-Boot (${VER})
+          # Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (${VER})
 
-          ## Milestone Reached in Rb8 (b8)
-          - **FIRST LINUX 6.6.165 BOOT!** \`boot linux-64 via EL2\` succeeded cleanly!
-          - **Android \`init first stage started!\`** and ran for **13.92s** before rebooting.
-          - **Exact Blocker Found:** \`partition(s) not found after polling timeout: boot_a, md_udc, super, tranfs, vbmeta_a, vbmeta_system_a, vbmeta_vendor_a\` and \`LoadWithAliases was unable to load mtk_charger_algorithm_class\`.
+          ## R9 Log Analysis
+          - \`initrd\` grew from \`14640K\` (Rb8) to \`16596K\` (R9), confirming \`.ko\` injection succeeded.
+          - Exact blocker found in \`console-ramoops-0\`:
+            - \`init: malformed module name: /lib/modules/\`
+            - \`init: LoadWithAliases was unable to load /lib/modules/\`
+          - Root cause: \`modules.dep\` contained absolute \`/lib/modules/\` paths instead of relative filenames expected by Android \`libmodprobe\`.
 
-          ## Fixes in ${VER}
-          - Switched release/image naming from \`b<num>\` to **version number** (\`${VER}\`).
-          - Auto-resolved **eMMC/MSDC + clk + pinctrl + pwrap + mt6358 + regulator + charger + touch** \`.ko\` modules and all recursive \`depends=\` dependencies from Stage 4 (\`${SRC_RUN_ID}\`).
-          - Generated \`modules.dep\`, \`modules.alias\`, \`modules.softdep\`, and topological \`modules.load\` inside \`/lib/modules/\` for first-stage \`init\`.
+          ## Fixes in TS ${TS_NUM} (${VER})
+          - Naming updated to **\`Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (${VER})\`** (TS increments only on major milestones; run number never resets).
+          - Fixed \`modules.dep\` to use **relative filenames only** (\`<mod>.ko: <dep>.ko\`), verified by Python assertions.
+          - Wrote both \`modules.load\` and \`modules.load.recovery\` with bare filenames only and logged pre-existing base ramdisk \`lib/modules/\` metadata.
+          - Auto-resolved eMMC/MSDC, clk, pinctrl, pwrap, mt6358, regulator, charger, and touch \`.ko\` modules from Stage 4 (\`${SRC_RUN_ID}\`).
 
           ## Safety Notes
-          - Back up working \`boot_a.img\` before flashing.
+          - Keep a backup of your working \`boot_a.img\` before flashing.
           - Flash only one slot (never \`boot_a\` and \`boot_b\` together).
           - Unplug charger on first test boot.
           EOF
@@ -431,14 +469,14 @@ jobs:
       - name: Upload Stage 6 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: kalashnikov-${{ github.run_number }}
+          name: kalashnikov-kv66-ts${{ env.TS_NUM }}-v${{ github.run_number }}
           path: pkg/
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: kalashnikov-v6.6.${{ github.run_number }}
-          name: Kalashnikov v6.6.${{ github.run_number }}
+          tag_name: kalashnikov-ts${{ env.TS_NUM }}-v${{ github.run_number }}
+          name: Kalashnikov KV 6.6 Pre-Boot TS ${{ env.TS_NUM }} (v${{ github.run_number }})
           body_path: pkg/RELEASE_NOTES.md
           prerelease: true
           files: |
