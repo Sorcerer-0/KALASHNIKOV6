@@ -1,566 +1,158 @@
-name: Kalashnikov-KV-6-6-Pre-Boot-TS12
+name: Kalashnikov Inject ILI7807S Panel Files
 
 on:
   workflow_dispatch:
     inputs:
-      artifact_run_id:
-        description: "Green Stage 7 Run ID containing Image.gz + 755 .ko"
-        required: true
-        default: "52909594712"
-        type: string
-      artifact_name:
-        description: "Artifact name to download"
-        required: true
-        default: "kalashnikov-kv66-ts9-v1"
-        type: string
-      usb_mode:
-        description: "USB module set to inject"
-        required: true
-        default: "tphy_musb_hdrc"
-        type: choice
-        options:
-          - tphy_musb_hdrc
-          - musb_hdrc_only
-          - tphy_musb
-          - musb_only
-          - tphy_only
-          - extcon_only
-          - none
-          - all
-      usb_dt_status:
-        description: "DT status for &usb (disabled isolates module_init vs mt_usb_probe)"
-        required: true
-        default: "disabled"
-        type: choice
-        options:
-          - disabled
-          - okay
+      cleanup_root:
+        description: "Delete uploaded files from repo root after injecting?"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  actions: read
   contents: write
 
-env:
-  TS_NUM: "12"
-
 jobs:
-  pre-boot-pack:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-
+  inject-ili7807s:
+    runs-on: ubuntu-latest
     steps:
-      - name: Check out device modules repo
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          path: kernel_device_modules-6.6
+          ref: Infinix-Hot-30
+          fetch-depth: 1
 
-      - name: Compute strict sequential version (+1 from latest release)
-        id: ver
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Detect kernel tree root & verify uploaded files
+        id: detect
         run: |
-          set -e
-          MAX_V=$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 200 --json tagName \
-            | python3 -c '
-          import json, re, sys
-          tags = json.load(sys.stdin)
-          nums = []
-          for t in tags:
-              m = re.search(r"-v(\d+)$", t.get("tagName", ""))
-              if m:
-                  nums.append(int(m.group(1)))
-          print(max(nums) if nums else 0)
-          ')
-          VER_NUM=$(( MAX_V + 1 ))
-          echo "ver_num=${VER_NUM}" >> "$GITHUB_OUTPUT"
-          echo "ver_tag=v${VER_NUM}" >> "$GITHUB_OUTPUT"
-          echo "ts_tag=ts${TS_NUM}-v${VER_NUM}" >> "$GITHUB_OUTPUT"
-          echo "release_tag=kalashnikov-ts${TS_NUM}-v${VER_NUM}" >> "$GITHUB_OUTPUT"
-          echo "release_name=Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (v${VER_NUM})" >> "$GITHUB_OUTPUT"
-          echo "Latest release v=${MAX_V} -> Next: Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (v${VER_NUM}) [usb_mode=${{ inputs.usb_mode }}, usb_dt=${{ inputs.usb_dt_status }}]"
+          set -euo pipefail
 
-      - name: Install pack & strip tools
-        run: |
-          set -e
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang cpio device-tree-compiler kmod llvm python3 xz-utils
+          echo "=== Files in repo root ==="
+          ls -la
 
-      - name: Restore dt-bindings cache
-        id: dtb_cache
-        uses: actions/cache@v4
-        with:
-          path: common-6.6
-          key: dt-bindings-android15-6.6-v1
+          # Detect where kernel drivers/ live (repo root or module subdir)
+          KROOT=""
+          for candidate in "." "kernel_device_modules-6.6" "mtk_modules" "kernel"; do
+            if [ -d "${candidate}/drivers/gpu/drm/panel" ]; then
+              KROOT="${candidate}"
+              break
+            fi
+          done
 
-      - name: Fetch dt-bindings headers (cache miss only)
-        if: steps.dtb_cache.outputs.cache-hit != 'true'
-        run: |
-          set -e
-          git clone --depth=1 --filter=blob:none --sparse -b android15-6.6 \
-            https://android.googlesource.com/kernel/common common-6.6
-          cd common-6.6
-          git sparse-checkout set include/dt-bindings arch/arm64/boot/dts
+          if [ -z "${KROOT}" ]; then
+            echo "[INFO] drivers/gpu/drm/panel not found at common paths; using repo root '.'"
+            KROOT="."
+          fi
 
-      - name: Download Stage 7 artifact (Image.gz + 755 .ko)
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ inputs.artifact_name }}
-          run-id: ${{ inputs.artifact_run_id }}
-          github-token: ${{ github.token }}
-          path: prev_artifact
+          echo "kroot=${KROOT}" >> "${GITHUB_OUTPUT}"
+          echo "[OK] Detected kernel root: ${KROOT}"
 
-      - name: Patch DTBO symbols, mmc0 fallback, USB DT status & compile DTB
-        env:
-          USB_DT_STATUS: ${{ inputs.usb_dt_status }}
-        run: |
-          set -e
-          MOD_DIR="$PWD/kernel_device_modules-6.6"
-          DTS_DIR="$MOD_DIR/arch/arm64/boot/dts/mediatek"
-          OUT="$PWD/out/dts"
-          mkdir -p "$OUT"
+          # Check required/optional uploaded files in repo root
+          FOUND=0
+          for f in \
+            "ili7807s_fhdp_dsi_vdo_txd.c" \
+            "Makefile.ili7807s" \
+            "primary_display.c" \
+            "panel-txd-ili7807s-vdo-90hz.c"; do
+            if [ -f "${f}" ]; then
+              echo "[FOUND] ${f} ($(wc -c < "${f}") bytes)"
+              FOUND=$((FOUND + 1))
+            else
+              echo "[SKIP]  ${f} (not found in root)"
+            fi
+          done
 
-          test -f "$DTS_DIR/x6831-mt6768-full.dtsi" || {
-            echo "ERROR: Missing $DTS_DIR/x6831-mt6768-full.dtsi"
+          if [ "${FOUND}" -eq 0 ]; then
+            echo "[ERR] No expected display files found in repo root!"
             exit 1
-          }
+          fi
 
-          cat > "$DTS_DIR/x6831-mt6768.dts" << EOF
-          #include "mt6768.dts"
-          #include "x6831-mt6768-full.dtsi"
-
-          &chosen {
-              bootargs = "console=tty0 root=/dev/ram";
-          };
-
-          /* mtk-sd.ko has no "mediatek,mt6768-mmc" entry; fallback to "mediatek,mt6779-mmc" */
-          &mmc0 {
-              status = "okay";
-              compatible = "mediatek,mt6768-mmc", "mediatek,mt6779-mmc";
-          };
-
-          /* Toggle &usb status to isolate musb_hdrc module_init() vs mt_usb_probe() */
-          &usb {
-              status = "${USB_DT_STATUS}";
-              dr_mode = "peripheral";
-              mode = <2>;
-              /delete-property/ usb-role-switch;
-          };
-
-          &mt6358regulator {
-              mt_pmic_vsim1_ldo_reg: ldo_vsim1 {
-                  regulator-name = "vsim1";
-                  regulator-min-microvolt = <1700000>;
-                  regulator-max-microvolt = <3100000>;
-                  regulator-enable-ramp-delay = <264>;
-              };
-              mt_pmic_vsim2_ldo_reg: ldo_vsim2 {
-                  regulator-name = "vsim2";
-                  regulator-min-microvolt = <1700000>;
-                  regulator-max-microvolt = <3100000>;
-                  regulator-enable-ramp-delay = <264>;
-              };
-          };
-
-          / {
-              ocp81375: ocp81375 {
-                  compatible = "awinic,ocp81375";
-              };
-          };
-          EOF
-
-          clang -E -nostdinc \
-            -I"$MOD_DIR/arch/arm64/boot/dts" \
-            -I"$DTS_DIR" \
-            -I"$MOD_DIR/include" \
-            -I"$PWD/common-6.6/include" \
-            -I"$PWD/common-6.6/arch/arm64/boot/dts" \
-            -undef -D__DTS__ -x assembler-with-cpp \
-            "$DTS_DIR/x6831-mt6768.dts" \
-            -o "$OUT/x6831-mt6768.pp.dts"
-
-          dtc -I dts -O dtb \
-            -@ \
-            -Wno-unit_address_vs_reg \
-            -Wno-avoid_unnecessary_addr_size \
-            -o "$OUT/x6831-mt6768.dtb" \
-            "$OUT/x6831-mt6768.pp.dts"
-
-          ls -lh "$OUT/x6831-mt6768.dtb"
-
-      - name: Inject MT6768 + DVFSRC + eMMC HS400 + selectable USB .ko stack & pack Header v2
-        env:
-          VER: ${{ steps.ver.outputs.ver_tag }}
-          TS_TAG: ${{ steps.ver.outputs.ts_tag }}
-          USB_MODE: ${{ inputs.usb_mode }}
+      - name: Inject files into target directories
         run: |
-          set -e
-          mkdir -p pkg/images staged_ko
-          cp out/dts/x6831-mt6768.dtb "pkg/images/x6831-mt6768-${TS_TAG}.dtb"
+          set -euo pipefail
+          KROOT="${{ steps.detect.outputs.kroot }}"
 
-          python3 - << 'PYEOF'
-          import gzip, os, re, shutil, struct, subprocess, tempfile
+          LCM_DIR="${KROOT}/drivers/misc/mediatek/lcm/ili7807s_fhdp_dsi_vdo_txd"
+          VIDEOX_DIR="${KROOT}/drivers/misc/mediatek/video/mt6768/videox"
+          DRM_PANEL_DIR="${KROOT}/drivers/gpu/drm/panel"
 
-          MAX_BOOT_SIZE = 33554432  # 32.00 MiB
-          PAGESIZE = 2048
-          BASE = 0x40000000
-          KERNEL_ADDR = BASE + 0x00080000   # 0x40080000
-          RAMDISK_ADDR = BASE + 0x07c80000  # 0x47c80000
-          SECOND_ADDR = 0x00000000
-          TAGS_ADDR = BASE + 0x0bc80000     # 0x4bc80000
-          DTB_ADDR = BASE + 0x0bc80000      # 0x4bc80000
-          OS_VERSION = 0
-          CMDLINE = b"bootopt=64S3,32N2,64N2 enforcing=0 androidboot.selinux=permissive clk_ignore_unused pd_ignore_unused"
-          EXTRA_CMDLINE = b""
-          NAME = b""
+          # 1) ili7807s_fhdp_dsi_vdo_txd.c (dfps_enable = 1 version)
+          if [ -f "ili7807s_fhdp_dsi_vdo_txd.c" ]; then
+            mkdir -p "${LCM_DIR}"
+            cp -fv "ili7807s_fhdp_dsi_vdo_txd.c" "${LCM_DIR}/ili7807s_fhdp_dsi_vdo_txd.c"
+          fi
 
-          kernel_img = None
-          ko_map = {}
-          for root, _, files in os.walk("prev_artifact"):
-              for fn in files:
-                  fp = os.path.join(root, fn)
-                  if fn == "Image.gz" and kernel_img is None:
-                      kernel_img = fp
-                  elif fn.endswith(".ko") and fn not in ko_map:
-                      ko_map[fn] = fp
+          # 2) Makefile.ili7807s -> LCM Makefile
+          if [ -f "Makefile.ili7807s" ]; then
+            mkdir -p "${LCM_DIR}"
+            cp -fv "Makefile.ili7807s" "${LCM_DIR}/Makefile"
+          fi
 
-          if not kernel_img:
-              raise SystemExit("ERROR: Image.gz not found in prev_artifact!")
-          print(f"Kernel: {kernel_img} ({os.path.getsize(kernel_img)} bytes)")
-          print(f"Available .ko in artifact: {len(ko_map)}")
+          # 3) primary_display.c
+          if [ -f "primary_display.c" ]; then
+            mkdir -p "${VIDEOX_DIR}"
+            cp -fv "primary_display.c" "${VIDEOX_DIR}/primary_display.c"
+          fi
 
-          target_order = [
-              "aee_aed.ko",
-              "clk-common.ko",
-              "clk-bringup.ko",
-              "clk-mt6768.ko",
-              "clk-mt6768-pg.ko",
-              "clk-fmeter-mt6768.ko",
-              "pinctrl-mtk-v2.ko",
-              "pinctrl-mt6768.ko",
-              "mtk-pmic-wrap.ko",
-              "mt6397.ko",
-              "mt6358-regulator.ko",
-              "mt635x-auxadc.ko",
-              "nvmem-mt635x-efuse.ko",
-              "nvmem_mtk-devinfo.ko",
-              "rtc-mt6397.ko",
-              "mtk-pmic-keys.ko",
-              "mtk-scpsys.ko",
-              "mtk-scpsys-mt6768.ko",
-              "mtk-pm-domain-disable-unused.ko",
-              "mtk_wdt.ko",
-              "bootprof.ko",
-              "mrdump.ko",
-              "mtk-dvfsrc.ko",
-              "mtk-dvfsrc-regulator.ko",
-              "mtk-dvfsrc-start.ko",
-              "emi.ko",
-              "mtk-emi.ko",
-              "mtk-emibus-icc.ko",
-              "mtk-smi.ko",
-              "cqhci.ko",
-              "mtk-sd.ko",
-              "blocktag.ko",
-              "pmic_lbat_service.ko",
-              "mt6358_battery.ko",
-              "mtk_charger_algorithm_class.ko",
-              "charger_class.ko",
-              "adapter_class.ko",
-              "mtk_charger_framework.ko",
-              "rt9471.ko",
-              "rt9759.ko",
-              "pd_dbg_info.ko",
-              "tcpc_class.ko",
-              "tcpc_rt1711h.ko",
-              "mtk_pd_adapter.ko",
-              "mtk_pd_charging.ko",
-          ]
+          # 4) Optional Linux 6.6 DRM panel driver + Makefile/Kconfig hook
+          if [ -f "panel-txd-ili7807s-vdo-90hz.c" ]; then
+            mkdir -p "${DRM_PANEL_DIR}"
+            cp -fv "panel-txd-ili7807s-vdo-90hz.c" "${DRM_PANEL_DIR}/panel-txd-ili7807s-vdo-90hz.c"
 
-          usb_mode = os.environ.get("USB_MODE", "tphy_musb_hdrc")
-          usb_sets = {
-              "none": [],
-              "tphy_only": ["phy-mtk-tphy.ko"],
-              "extcon_only": ["extcon-mtk-usb.ko"],
-              "musb_hdrc_only": ["musb_hdrc.ko"],
-              "tphy_musb_hdrc": ["phy-mtk-tphy.ko", "musb_hdrc.ko"],
-              "musb_only": ["musb_hdrc.ko", "musb_main.ko"],
-              "tphy_musb": ["phy-mtk-tphy.ko", "musb_hdrc.ko", "musb_main.ko"],
-              "all": ["phy-mtk-tphy.ko", "musb_hdrc.ko", "musb_main.ko", "extcon-mtk-usb.ko"],
-          }
-          selected_usb = usb_sets.get(usb_mode, [])
-          print(f"USB_MODE={usb_mode} -> adding USB modules: {selected_usb}")
-          target_order.extend(selected_usb)
+            if [ -f "${DRM_PANEL_DIR}/Makefile" ] && \
+               ! grep -q "panel-txd-ili7807s-vdo-90hz.o" "${DRM_PANEL_DIR}/Makefile"; then
+              echo 'obj-$(CONFIG_DRM_PANEL_TXD_ILI7807S_VDO_90HZ) += panel-txd-ili7807s-vdo-90hz.o' \
+                >> "${DRM_PANEL_DIR}/Makefile"
+              echo "[OK] Patched ${DRM_PANEL_DIR}/Makefile"
+            fi
 
-          exclude_patterns = [
-              r"mtk-mmc",
-              r"scpsys[-_]dummy",
-              r"ffa",
-              r"mcDrvModule",
-              r"ufs",
-              r"ise_lpm",
-              r"mtk-ise",
-              r"rpmb",
-              r"smi[-_]dbg",
-              r"dramc",
-              r"dvfsrc[-_]helper",
-              r"mmdvfs",
-              r"mt6761",
-              r"mt6765",
-              r"mt6781",
-              r"mt6833",
-              r"mt6853",
-              r"mt6877",
-              r"mt6893",
-              r"mt6899",
-              r"mt6991",
-              r"mt6363",
-              r"mt6373",
-          ]
+            if [ -f "${DRM_PANEL_DIR}/Kconfig" ] && \
+               ! grep -q "DRM_PANEL_TXD_ILI7807S_VDO_90HZ" "${DRM_PANEL_DIR}/Kconfig"; then
+              cat >> "${DRM_PANEL_DIR}/Kconfig" << 'KCFG'
 
-          def is_excluded(fn):
-              return any(re.search(p, fn) for p in exclude_patterns)
+          config DRM_PANEL_TXD_ILI7807S_VDO_90HZ
+          	tristate "TXD ILI7807S FHD+ 90Hz DSI Video Mode panel (x6831)"
+          	depends on OF && DRM_MIPI_DSI && BACKLIGHT_CLASS_DEVICE
+          	help
+          	  Say Y or M here for Infinix Hot 30 (x6831) TXD ILI7807S panel.
+          KCFG
+              echo "[OK] Patched ${DRM_PANEL_DIR}/Kconfig"
+            fi
+          fi
 
-          def get_deps(path):
-              out = subprocess.check_output(["modinfo", "-F", "depends", path], text=True).strip()
-              if not out:
-                  return []
-              deps = []
-              for d in out.split(","):
-                  d = d.strip()
-                  if not d:
-                      continue
-                  if not d.endswith(".ko"):
-                      d = d + ".ko"
-                  deps.append(d)
-              return deps
+          # Optional cleanup of root copies
+          if [ "${{ inputs.cleanup_root }}" = "true" ]; then
+            rm -fv \
+              "ili7807s_fhdp_dsi_vdo_txd.c" \
+              "Makefile.ili7807s" \
+              "primary_display.c" \
+              "panel-txd-ili7807s-vdo-90hz.c"
+          fi
 
-          def get_exported_syms(path):
-              try:
-                  out = subprocess.check_output(["llvm-nm", "--defined-only", path], text=True, stderr=subprocess.DEVNULL)
-              except Exception:
-                  return set()
-              syms = set()
-              for line in out.splitlines():
-                  parts = line.split()
-                  if len(parts) >= 3 and (
-                      parts[2].startswith("__ksymtab_")
-                      or parts[2].startswith("__crc_")
-                  ):
-                      syms.add(parts[2])
-              return syms
-
-          ordered = []
-          visited = set()
-          exported_seen = {}
-
-          def add_mod(fn):
-              if fn in visited or fn not in ko_map or is_excluded(fn):
-                  return
-              visited.add(fn)
-              for d in get_deps(ko_map[fn]):
-                  if d in ko_map and not is_excluded(d):
-                      add_mod(d)
-              syms = get_exported_syms(ko_map[fn])
-              dup = [s for s in syms if s in exported_seen]
-              if dup:
-                  print(f"SKIP DUPLICATE SYMBOL MOD: {fn} (conflicts with {exported_seen[dup[0]]}: {dup[0]})")
-                  return
-              for s in syms:
-                  exported_seen[s] = fn
-              ordered.append(fn)
-
-          for fn in target_order:
-              if fn not in ko_map:
-                  print(f"NOTE: {fn} not found in artifact, skipping.")
-                  continue
-              add_mod(fn)
-
-          total_bytes = 0
-          for fn in ordered:
-              dst = os.path.join("staged_ko", fn)
-              shutil.copy2(ko_map[fn], dst)
-              subprocess.run(["llvm-strip", "--strip-debug", dst], check=True)
-              total_bytes += os.path.getsize(dst)
-
-          print(f"=== modules.load ({len(ordered)} modules, {total_bytes / 1048576:.2f} MiB stripped) ===")
-          for fn in ordered:
-              sz = os.path.getsize(os.path.join("staged_ko", fn)) // 1024
-              print(f"  {fn} ({sz}K)")
-
-          dep_lines = []
-          for fn in ordered:
-              dlist = [f"/lib/modules/{d}" for d in get_deps(os.path.join("staged_ko", fn)) if d in ordered]
-              dep_lines.append(f"/lib/modules/{fn}: {' '.join(dlist)}".rstrip())
-
-          # Wrap DTB with Android DT Table header (0xd7b7ab1e)
-          dtb_raw = open("out/dts/x6831-mt6768.dtb", "rb").read()
-          hdr_size = 32
-          entry_size = 32
-          dtbo_hdr = struct.pack(
-              ">IIIIIIII",
-              0xd7b7ab1e,
-              hdr_size + entry_size + len(dtb_raw),
-              hdr_size,
-              entry_size,
-              1,
-              hdr_size,
-              0,
-              0,
-          )
-          dtbo_entry = struct.pack(
-              ">IIIIIIII",
-              len(dtb_raw),
-              hdr_size + entry_size,
-              0, 0, 0, 0, 0, 0,
-          )
-          dtb_img = dtbo_hdr + dtbo_entry + dtb_raw
-
-          ts_tag = os.environ["TS_TAG"]
-          base_targets = [
-              ("boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-{ts_tag}.img"),
-              ("twrp_base.img.gz", f"pkg/images/boot-kalashnikov-twrp-{ts_tag}.img"),
-          ]
-
-          def read_bootimg_bytes(path):
-              raw = open(path, "rb").read()
-              if path.endswith(".gz"):
-                  return gzip.decompress(raw)
-              return raw
-
-          def extract_ramdisk_from_bootimg(data, path):
-              if data[:8] != b"ANDROID!":
-                  raise SystemExit(f"ERROR: {path} is not ANDROID! boot image")
-              kernel_sz, _, ramdisk_sz, _, _, _, _, page_sz = struct.unpack_from("<8I", data, 8)
-              def pad(n):
-                  return (n + page_sz - 1) // page_sz * page_sz
-              rd_off = page_sz + pad(kernel_sz)
-              return data[rd_off:rd_off + ramdisk_sz]
-
-          def unpack_ramdisk_to_dir(rd_bytes, dest_dir):
-              if rd_bytes[:2] == b"\x1f\x8b":
-                  cpio_bytes = gzip.decompress(rd_bytes)
-              elif rd_bytes[:6] == b"\xfd7zXZ\x00":
-                  cpio_bytes = subprocess.check_output(["xz", "-dc"], input=rd_bytes)
-              elif rd_bytes[:4] == b"\x02\x21\x4c\x18":
-                  cpio_bytes = subprocess.check_output(["lz4", "-dc"], input=rd_bytes)
-              else:
-                  cpio_bytes = rd_bytes
-              subprocess.run(["cpio", "-idm", "--quiet"], cwd=dest_dir, input=cpio_bytes, check=True)
-
-          def pack_dir_to_xz_cpio(src_dir):
-              find_out = subprocess.check_output(["find", ".", "-print0"], cwd=src_dir)
-              entries = sorted(e for e in find_out.split(b"\x00") if e)
-              cpio_bytes = subprocess.check_output(
-                  ["cpio", "-o", "-H", "newc", "-0", "--quiet"],
-                  cwd=src_dir,
-                  input=b"\x00".join(entries) + b"\x00",
-              )
-              xz_bytes = subprocess.check_output(["xz", "-9", "--check=crc32", "-c"], input=cpio_bytes)
-              return len(cpio_bytes), xz_bytes
-
-          def build_bootimg_v2(kernel_bytes, ramdisk_bytes, dtb_bytes, out_path):
-              def pad_buf(b):
-                  rem = len(b) % PAGESIZE
-                  return b if rem == 0 else b + b"\x00" * (PAGESIZE - rem)
-              header = struct.pack(
-                  "<8s10I16s512s32s1024sIQ",
-                  b"ANDROID!",
-                  len(kernel_bytes),
-                  KERNEL_ADDR,
-                  len(ramdisk_bytes),
-                  RAMDISK_ADDR,
-                  0,
-                  SECOND_ADDR,
-                  TAGS_ADDR,
-                  PAGESIZE,
-                  2,  # header_version = 2
-                  OS_VERSION,
-                  NAME,
-                  CMDLINE,
-                  b"\x00" * 32,
-                  EXTRA_CMDLINE,
-                  0,  # recovery_dtbo_size
-                  0,  # recovery_dtbo_offset
-              )
-              header_v2 = header + struct.pack("<IIQ", 1660, len(dtb_bytes), DTB_ADDR)
-              header_page = pad_buf(header_v2)
-              out_buf = header_page + pad_buf(kernel_bytes) + pad_buf(ramdisk_bytes) + pad_buf(dtb_bytes)
-              if len(out_buf) > MAX_BOOT_SIZE:
-                  raise SystemExit(
-                      f"ERROR: {out_path} exceeds 32 MiB! total={len(out_buf)} bytes ({len(out_buf)/1048576:.2f} MiB)"
-                  )
-              with open(out_path, "wb") as f:
-                  f.write(out_buf)
-              return len(out_buf)
-
-          kernel_bytes = open(kernel_img, "rb").read()
-          packed_any = False
-
-          for base_name, out_img in base_targets:
-              matches = [
-                  os.path.join(dp, base_name)
-                  for dp, _, fns in os.walk("kernel_device_modules-6.6")
-                  if base_name in fns
-              ]
-              if not matches:
-                  print(f"WARNING: {base_name} not found in repo, skipping.")
-                  continue
-              base_path = matches[0]
-              packed_any = True
-              with tempfile.TemporaryDirectory() as td:
-                  boot_bytes = read_bootimg_bytes(base_path)
-                  rd_raw = extract_ramdisk_from_bootimg(boot_bytes, base_path)
-                  unpack_ramdisk_to_dir(rd_raw, td)
-                  mod_dir = os.path.join(td, "lib", "modules")
-                  os.makedirs(mod_dir, exist_ok=True)
-                  for fn in ordered:
-                      shutil.copy2(os.path.join("staged_ko", fn), os.path.join(mod_dir, fn))
-                  with open(os.path.join(mod_dir, "modules.load"), "w") as f:
-                      f.write("\n".join(ordered) + "\n")
-                  with open(os.path.join(mod_dir, "modules.dep"), "w") as f:
-                      f.write("\n".join(dep_lines) + "\n")
-                  cpio_len, rd_xz = pack_dir_to_xz_cpio(td)
-                  total = build_bootimg_v2(kernel_bytes, rd_xz, dtb_img, out_img)
-                  print(
-                      f"Packed {out_img}: total={total} bytes ({total/1048576:.2f} MiB), "
-                      f"ramdisk={cpio_len} -> {len(rd_xz)} bytes, ko={len(ordered)}"
-                  )
-
-          if not packed_any:
-              raise SystemExit("ERROR: Neither boot_base.img.gz nor twrp_base.img.gz found in repo!")
-          PYEOF
-
-      - name: Generate Release Notes & CHANGELOG
+      - name: Check MT6382 / BDG support in 6.6 DRM
         run: |
-          set -e
-          VER_TAG="${{ steps.ver.outputs.ver_tag }}"
-          TS_TAG="${{ steps.ver.outputs.ts_tag }}"
-          REL_NAME="${{ steps.ver.outputs.release_name }}"
-          cat > pkg/RELEASE_NOTES.md << EOF
-          # ${REL_NAME}
+          set +e
+          KROOT="${{ steps.detect.outputs.kroot }}"
+          echo "=== Searching drivers/gpu/drm/mediatek/ for mt6382/bdg ==="
+          if [ -d "${KROOT}/drivers/gpu/drm/mediatek" ]; then
+            grep -rniE "mt6382|bdg_set_cmdq|bdg_is_bdg_connected" \
+              "${KROOT}/drivers/gpu/drm/mediatek/" | head -n 100
+          else
+            echo "[INFO] ${KROOT}/drivers/gpu/drm/mediatek not found in this repo."
+          fi
+          echo "=== Check finished ==="
 
-          - **Source artifact:** \`${{ inputs.artifact_name }}\` (run \`${{ inputs.artifact_run_id }}\`)
-          - **USB mode:** \`${{ inputs.usb_mode }}\` | **\`&usb\` status:** \`${{ inputs.usb_dt_status }}\`
-          - **Changes in ${VER_TAG} (TS 12):**
-            - Added \`usb_dt_status\` input (default \`disabled\`) to isolate \`musb_hdrc.ko\` \`module_init()\` vs \`mt_usb_probe()\`
-            - Kept strict auto-sequential \`v\` numbering (\`max(existing releases) + 1\`)
-          - **Files:** \`boot-kalashnikov-ofox-${TS_TAG}.img\`, \`boot-kalashnikov-twrp-${TS_TAG}.img\`, \`x6831-mt6768-${TS_TAG}.dtb\`
-          EOF
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: kalashnikov-kv66-${{ steps.ver.outputs.ts_tag }}
-          path: pkg/images/*
-
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Commit and push changes
         run: |
-          set -e
-          gh release create "${{ steps.ver.outputs.release_tag }}" \
-            pkg/images/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "${{ steps.ver.outputs.release_name }}" \
-            --notes-file pkg/RELEASE_NOTES.md
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "[INFO] No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Kalashnikov: inject x6831 ili7807s display files"
+          git push origin HEAD:Infinix-Hot-30
