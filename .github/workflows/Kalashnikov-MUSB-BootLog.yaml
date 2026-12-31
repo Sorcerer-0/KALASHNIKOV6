@@ -1,0 +1,415 @@
+name: Kalashnikov-MUSB-BootLog
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_run_id:
+        description: "Green Stage 7 Run ID containing Image.gz + 755 .ko"
+        required: true
+        default: "52909594712"
+        type: string
+      artifact_name:
+        description: "Artifact name to download"
+        required: true
+        default: "kalashnikov-kv66-ts9-v1"
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+env:
+  TS_NUM: "12"
+
+jobs:
+  pack-musb-debug:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Compute monotonic version (never resets or jumps)
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          LAST_VER=$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName -q '.[].tagName' \
+            | grep -oE 'v[0-9]+$' | sed 's/v//' | sort -n | tail -n1 || true)
+          if [ -z "$LAST_VER" ]; then
+            NEXT_VER=1
+          else
+            NEXT_VER=$((LAST_VER + 1))
+          fi
+          TS_TAG="ts${TS_NUM}-v${NEXT_VER}"
+          REL_TAG="kalashnikov-${TS_TAG}"
+          REL_NAME="Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (v${NEXT_VER})"
+          echo "ver=v${NEXT_VER}" >> "$GITHUB_OUTPUT"
+          echo "ts_tag=${TS_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${REL_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_name=${REL_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Computed Version: ${REL_NAME}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: kernel_device_modules-6.6
+
+      - name: Install pack & strip tools
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cpio device-tree-compiler kmod llvm python3 xz-utils
+
+      - name: Restore dt-bindings cache
+        id: dtb_cache
+        uses: actions/cache@v4
+        with:
+          path: common-6.6
+          key: dt-bindings-android15-6.6-v1
+
+      - name: Fetch dt-bindings headers (cache miss only)
+        if: steps.dtb_cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          git clone --depth=1 --filter=blob:none --sparse -b android15-6.6 \
+            https://android.googlesource.com/kernel/common common-6.6
+          cd common-6.6
+          git sparse-checkout set include/dt-bindings arch/arm64/boot/dts
+
+      - name: Download Stage 7 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.artifact_run_id }}
+          github-token: ${{ github.token }}
+          path: prev_artifact
+
+      - name: Compile x6831-mt6768.dtb (50/50 DTBO symbols + mmc0 fallback)
+        run: |
+          set -e
+          MOD_DIR="$PWD/kernel_device_modules-6.6"
+          DTS_DIR="$MOD_DIR/arch/arm64/boot/dts/mediatek"
+          OUT="$PWD/out/dts"
+          mkdir -p "$OUT"
+          cat > "$DTS_DIR/x6831-mt6768.dts" << 'EOF'
+          #include "mt6768.dts"
+          #include "x6831-mt6768-full.dtsi"
+
+          &chosen {
+              bootargs = "console=tty0 root=/dev/ram";
+          };
+
+          &mmc0 {
+              status = "okay";
+              compatible = "mediatek,mt6768-mmc", "mediatek,mt6779-mmc";
+          };
+
+          &usb {
+              status = "okay";
+              dr_mode = "peripheral";
+              mode = <2>;
+              /delete-property/ usb-role-switch;
+          };
+
+          &mt6358regulator {
+              mt_pmic_vsim1_ldo_reg: ldo_vsim1 {
+                  regulator-name = "vsim1";
+                  regulator-min-microvolt = <1700000>;
+                  regulator-max-microvolt = <3100000>;
+                  regulator-enable-ramp-delay = <264>;
+              };
+              mt_pmic_vsim2_ldo_reg: ldo_vsim2 {
+                  regulator-name = "vsim2";
+                  regulator-min-microvolt = <1700000>;
+                  regulator-max-microvolt = <3100000>;
+                  regulator-enable-ramp-delay = <264>;
+              };
+          };
+
+          / {
+              ocp81375: ocp81375 {
+                  compatible = "awinic,ocp81375";
+              };
+          };
+          EOF
+          clang -E -nostdinc \
+            -I"$MOD_DIR/arch/arm64/boot/dts" \
+            -I"$DTS_DIR" \
+            -I"$MOD_DIR/include" \
+            -I"$PWD/common-6.6/include" \
+            -I"$PWD/common-6.6/arch/arm64/boot/dts" \
+            -undef -D__DTS__ -x assembler-with-cpp \
+            "$DTS_DIR/x6831-mt6768.dts" \
+            -o "$OUT/x6831-mt6768.pp.dts"
+          dtc -I dts -O dtb -@ \
+            -Wno-unit_address_vs_reg \
+            -Wno-avoid_unnecessary_addr_size \
+            -o "$OUT/x6831-mt6768.dtb" \
+            "$OUT/x6831-mt6768.pp.dts"
+          ls -lh "$OUT/x6831-mt6768.dtb"
+
+      - name: Inject modules (defer musb_hdrc.ko to on boot) & pack Header v2
+        env:
+          TS_TAG: ${{ steps.ver.outputs.ts_tag }}
+        run: |
+          set -e
+          mkdir -p pkg/images staged_ko late_ko
+          cp out/dts/x6831-mt6768.dtb "pkg/images/x6831-mt6768-${TS_TAG}.dtb"
+          python3 - << 'PYEOF'
+          import gzip, os, re, shutil, struct, subprocess, tempfile
+
+          MAX_BOOT_SIZE = 33554432
+          PAGESIZE = 2048
+          BASE = 0x40000000
+          KERNEL_ADDR = BASE + 0x00080000
+          RAMDISK_ADDR = BASE + 0x07c80000
+          SECOND_ADDR = 0x00000000
+          TAGS_ADDR = BASE + 0x0bc80000
+          DTB_ADDR = BASE + 0x0bc80000
+          OS_VERSION = 0x18000186
+          HEADER_SIZE = 1660
+          BOARD = b""
+          CMDLINE = b"bootopt=64S3,32N2,64N2 enforcing=0 androidboot.selinux=permissive clk_ignore_unused pd_ignore_unused"
+          TS_TAG = os.environ["TS_TAG"]
+
+          EXCLUDE_PATTERNS = [
+              r"scpsys[-_]dummy", r"mtk[-_]scpsys[-_]bringup", r"ffa[-_]v11",
+              r"mcDrvModule", r"ufs[-_]mediatek", r"ise[-_]lpm", r"ise[-_]mailbox",
+              r"rpmb", r"mtk[-_]mmc", r"smi[-_]dbg", r"dramc", r"dvfsrc[-_]helper",
+              r"mmdvfs", r"mt6761", r"mt6765", r"mt6781", r"mt6833", r"mt6855",
+              r"mt6877", r"mt6893", r"mt6899", r"mt6991", r"mt6363", r"mt6373",
+              r"mediatek[-_]drm", r"mtk[-_]mml", r"i2c[-_]mt65xx", r"log[-_]store",
+              r"device[-_]apc", r"pinctrl[-_]mtk[-_]common[-_]v2[-_]debug",
+          ]
+          def is_excluded(name):
+              return any(re.search(p, name) for p in EXCLUDE_PATTERNS)
+
+          # Keep musb_hdrc out of first_stage_init modules.load; load it on boot instead
+          LATE_MODS = {"musb_hdrc", "musb_main"}
+
+          ko_map = {}
+          for dp, _, fns in os.walk("prev_artifact"):
+              for fn in fns:
+                  if fn.endswith(".ko"):
+                      mod_name = fn[:-3].replace("-", "_")
+                      ko_map[mod_name] = os.path.join(dp, fn)
+
+          def get_depends(path):
+              try:
+                  out = subprocess.check_output(["modinfo", "-F", "depends", path], text=True, stderr=subprocess.DEVNULL).strip()
+                  return [d.strip().replace("-", "_") for d in out.split(",") if d.strip()]
+              except Exception:
+                  return []
+
+          def get_aliases(path):
+              try:
+                  out = subprocess.check_output(["modinfo", "-F", "alias", path], text=True, stderr=subprocess.DEVNULL).strip()
+                  return [a.strip() for a in out.splitlines() if a.strip()]
+              except Exception:
+                  return []
+
+          def get_exported_symbols(path):
+              try:
+                  out = subprocess.check_output(["llvm-nm", "--defined-only", path], text=True, stderr=subprocess.DEVNULL)
+                  syms = set()
+                  for ln in out.splitlines():
+                      parts = ln.split()
+                      if len(parts) >= 3 and parts[2].startswith("__ksymtab_"):
+                          syms.add(parts[2][len("__ksymtab_"):])
+                  return syms
+              except Exception:
+                  return set()
+
+          seed_patterns = [
+              r"^aee_aed$", r"^clk_common$", r"^clk_bringup$", r"^clk_mt6768$",
+              r"^clk_mt6768_pg$", r"^pinctrl_mtk_v2$", r"^pinctrl_mt6768$",
+              r"^mtk_pmic_wrap$", r"^mt6397$", r"^mt6358_regulator$",
+              r"^mt635x_auxadc$", r"^nvmem_mt635x_efuse$", r"^mt6397_rtc$",
+              r"^mtk_pmic_keys$", r"^mtk_scpsys$", r"^mtk_scpsys_mt6768$",
+              r"^mtk_pm_domain_disable_unused$", r"^mtk_wdt$", r"^bootprof$",
+              r"^mrdump$", r"^mtk_dvfsrc$", r"^mtk_dvfsrc_regulator$",
+              r"^mtk_dvfsrc_start$", r"^emi$", r"^mtk_emi$", r"^mtk_emibus_icc$",
+              r"^mtk_smi$", r"^cqhci$", r"^mtk_sd$", r"^mmc_core$", r"^mmc_block$",
+              r"^tcpc_class$", r"^tcpc_rt1711h$", r"^mtk_pd$", r"^mtk_charger",
+              r"^phy_mtk_tphy$", r"^extcon_mtk_usb$",
+          ]
+
+          seeds = []
+          for pat in seed_patterns:
+              for k in sorted(ko_map):
+                  if not is_excluded(k) and k not in LATE_MODS and re.search(pat, k) and k not in seeds:
+                      seeds.append(k)
+
+          order, visited, visiting, deps_map = [], set(), set(), {}
+          def resolve(mod):
+              if is_excluded(mod) or mod in LATE_MODS or mod in visited or mod not in ko_map or mod in visiting:
+                  return
+              visiting.add(mod)
+              deps = get_depends(ko_map[mod])
+              deps_map[mod] = [d for d in deps if d in ko_map and not is_excluded(d) and d not in LATE_MODS]
+              for d in deps_map[mod]:
+                  resolve(d)
+              visiting.remove(mod)
+              visited.add(mod)
+              order.append(mod)
+
+          for s in seeds:
+              resolve(s)
+
+          sym_owner, filtered = {}, []
+          for m in order:
+              syms = get_exported_symbols(ko_map[m])
+              if any(s in sym_owner for s in syms):
+                  continue
+              for s in syms:
+                  sym_owner[s] = m
+              filtered.append(m)
+          order = filtered
+
+          staged_dir, late_dir = "staged_ko", "late_ko"
+          kept = []
+          for m in order:
+              src = ko_map[m]
+              fn = os.path.basename(src)
+              dst = os.path.join(staged_dir, fn)
+              shutil.copy2(src, dst)
+              subprocess.run(["llvm-strip", "--strip-debug", dst], check=False)
+              kept.append((m, fn, dst))
+
+          late_files = []
+          for m in ("musb_hdrc", "musb_main"):
+              if m in ko_map:
+                  src = ko_map[m]
+                  fn = os.path.basename(src)
+                  dst = os.path.join(late_dir, fn)
+                  shutil.copy2(src, dst)
+                  subprocess.run(["llvm-strip", "--strip-debug", dst], check=False)
+                  late_files.append(fn)
+          print(f"Early modules.load: {len(kept)} | Deferred to 'on boot': {late_files}")
+
+          fn_by_mod = {m: fn for m, fn, _ in kept}
+          load_content = "".join(f"{fn}\n" for _, fn, _ in kept)
+          for load_name in ("modules.load", "modules.load.recovery"):
+              with open(os.path.join(staged_dir, load_name), "w") as f:
+                  f.write(load_content)
+
+          with open(os.path.join(staged_dir, "modules.dep"), "w") as f:
+              for m, fn, _ in kept:
+                  dfiles = [fn_by_mod[d] for d in deps_map.get(m, []) if d in fn_by_mod]
+                  f.write(f"{fn}: {' '.join(dfiles)}\n" if dfiles else f"{fn}:\n")
+
+          with open(os.path.join(staged_dir, "modules.alias"), "w") as f:
+              for m, fn, dst in kept:
+                  for a in get_aliases(dst):
+                      f.write(f"alias {a} {m}\n")
+
+          for empty_meta in ("modules.softdep", "modules.blocklist"):
+              open(os.path.join(staged_dir, empty_meta), "w").close()
+
+          def pad(b, page=PAGESIZE):
+              rem = len(b) % page
+              return b + (b"\x00" * (page - rem) if rem else b"")
+
+          def wrap_dt_table(fdt_bytes):
+              dt_size = len(fdt_bytes)
+              total_size = 64 + dt_size
+              hdr = struct.pack(">8I", 0xD7B7AB1E, total_size, 32, 32, 1, 32, PAGESIZE, 0)
+              entry = struct.pack(">8I", dt_size, 64, 0, 0, 0, 0, 0, 0)
+              return hdr + entry + fdt_bytes
+
+          def find_kernel():
+              for dp, _, fns in os.walk("prev_artifact"):
+                  if "Image.gz" in fns:
+                      return open(os.path.join(dp, "Image.gz"), "rb").read()
+              raise FileNotFoundError("Image.gz not found")
+
+          def inject(gz_path):
+              raw = gzip.open(gz_path, "rb").read()
+              ksize, _, rsize, _, _, _, _, psize = struct.unpack("<8I", raw[8:40])
+              roff = psize + ((ksize + psize - 1) // psize) * psize
+              rd = raw[roff:roff + rsize]
+              cpio_bytes = gzip.decompress(rd) if rd[:2] == b"\x1f\x8b" else rd
+              with tempfile.TemporaryDirectory() as tmp:
+                  subprocess.run(["cpio", "-idm", "--quiet"], input=cpio_bytes, cwd=tmp, check=True)
+                  mod_dst = os.path.join(tmp, "lib", "modules")
+                  os.makedirs(mod_dst, exist_ok=True)
+                  for fn in os.listdir(staged_dir):
+                      shutil.copy2(os.path.join(staged_dir, fn), os.path.join(mod_dst, fn))
+                  for fn in late_files:
+                      shutil.copy2(os.path.join(late_dir, fn), os.path.join(mod_dst, fn))
+
+                  rc_path = os.path.join(tmp, "init.kalashnikov_modules.rc")
+                  with open(rc_path, "w") as f:
+                      f.write("on early-init\n")
+                      for _, fn, _ in kept:
+                          f.write(f"    insmod /lib/modules/{fn}\n")
+                      f.write("\non boot\n")
+                      for fn in late_files:
+                          f.write(f"    insmod /lib/modules/{fn}\n")
+
+                  for rc_cand in ("init.recovery.mt6768.rc", "init.rc"):
+                      cp = os.path.join(tmp, rc_cand)
+                      if os.path.exists(cp):
+                          txt = open(cp, "r", errors="ignore").read()
+                          imp = "import /init.kalashnikov_modules.rc"
+                          if imp not in txt:
+                              open(cp, "w").write(imp + "\n" + txt)
+                          break
+
+                  flist = subprocess.check_output(["find", "."], cwd=tmp)
+                  new_cpio = subprocess.check_output(["cpio", "-o", "-H", "newc", "--quiet"], input=flist, cwd=tmp)
+                  return subprocess.check_output(["xz", "--check=crc32", "-6", "-T0", "-c"], input=new_cpio)
+
+          def pack_v2(kernel, ramdisk, dtb, out_path):
+              hdr = bytearray()
+              hdr += b"ANDROID!"
+              hdr += struct.pack("<10I", len(kernel), KERNEL_ADDR, len(ramdisk), RAMDISK_ADDR, 0, SECOND_ADDR, TAGS_ADDR, PAGESIZE, 2, OS_VERSION)
+              hdr += BOARD.ljust(16, b"\x00")[:16]
+              hdr += CMDLINE.ljust(512, b"\x00")[:512]
+              hdr += b"\x00" * 32 + b"\x00" * 1024
+              hdr += struct.pack("<I", 0) + struct.pack("<Q", 0)
+              hdr += struct.pack("<I", HEADER_SIZE) + struct.pack("<I", len(dtb)) + struct.pack("<Q", DTB_ADDR)
+              img = pad(bytes(hdr)) + pad(kernel) + pad(ramdisk) + pad(dtb)
+              assert len(img) <= MAX_BOOT_SIZE, f"{out_path} too large: {len(img)}"
+              open(out_path, "wb").write(img)
+              print(f"Packed {os.path.basename(out_path)}: {len(img)/1048576:.2f} MiB")
+
+          kernel = find_kernel()
+          dtb_table = wrap_dt_table(open("out/dts/x6831-mt6768.dtb", "rb").read())
+          for base_name, out_path in [
+              ("boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-{TS_TAG}.img"),
+              ("twrp_base.img.gz", f"pkg/images/boot-kalashnikov-twrp-{TS_TAG}.img"),
+          ]:
+              matches = [os.path.join(dp, base_name) for dp, _, fns in os.walk("kernel_device_modules-6.6") if base_name in fns]
+              if matches:
+                  pack_v2(kernel, inject(matches[0]), dtb_table, out_path)
+          PYEOF
+
+      - name: Generate Release Notes
+        env:
+          REL_NAME: ${{ steps.ver.outputs.release_name }}
+        run: |
+          cat > pkg/RELEASE_NOTES.md << EOF
+          # ${REL_NAME} (MUSB deferred to on boot)
+          - Moved \`musb_hdrc.ko\` and \`musb_main.ko\` out of \`modules.load\` (\`first_stage_init\`) and deferred them to \`on boot\` via \`init.kalashnikov_modules.rc\`.
+          - Goal: avoid the 12s silent shutoff and capture the exact \`musb_hdrc\` error/panic inside \`console-ramoops-0\`.
+          - Keep a backup of your working \`boot_a.img\`, flash only one slot, and unplug the charger on first test boot.
+          EOF
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kalashnikov-kv66-${{ steps.ver.outputs.ts_tag }}
+          path: pkg/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          gh release create "${{ steps.ver.outputs.release_tag }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${{ steps.ver.outputs.release_name }}" \
+            --notes-file pkg/RELEASE_NOTES.md \
+            --prerelease \
+            pkg/images/*
