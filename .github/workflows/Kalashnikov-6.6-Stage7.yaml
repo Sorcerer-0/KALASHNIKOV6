@@ -14,7 +14,7 @@ on:
         default: "kalashnikov-kv66-ts9-v1"
         type: string
       usb_mode:
-        description: "USB module set to inject (peripheral-only & musb_hdrc split)"
+        description: "USB module set to inject"
         required: true
         default: "tphy_musb_hdrc"
         type: choice
@@ -27,6 +27,14 @@ on:
           - extcon_only
           - none
           - all
+      usb_dt_status:
+        description: "DT status for &usb (disabled isolates module_init vs mt_usb_probe)"
+        required: true
+        default: "disabled"
+        type: choice
+        options:
+          - disabled
+          - okay
 
 permissions:
   actions: read
@@ -69,7 +77,7 @@ jobs:
           echo "ts_tag=ts${TS_NUM}-v${VER_NUM}" >> "$GITHUB_OUTPUT"
           echo "release_tag=kalashnikov-ts${TS_NUM}-v${VER_NUM}" >> "$GITHUB_OUTPUT"
           echo "release_name=Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (v${VER_NUM})" >> "$GITHUB_OUTPUT"
-          echo "Latest release v=${MAX_V} -> Next: Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (v${VER_NUM}) [usb_mode=${{ inputs.usb_mode }}]"
+          echo "Latest release v=${MAX_V} -> Next: Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (v${VER_NUM}) [usb_mode=${{ inputs.usb_mode }}, usb_dt=${{ inputs.usb_dt_status }}]"
 
       - name: Install pack & strip tools
         run: |
@@ -102,19 +110,9 @@ jobs:
           github-token: ${{ github.token }}
           path: prev_artifact
 
-      - name: Inspect musb_hdrc & musb_main parameters
-        run: |
-          set -e
-          for m in musb_hdrc.ko musb_main.ko phy-mtk-tphy.ko; do
-            FP=$(find prev_artifact -name "$m" | head -n 1 || true)
-            if [ -n "$FP" ]; then
-              echo "=== $m ==="
-              modinfo -F depends "$FP" | sed 's/^/  depends: /' || true
-              modinfo -F parm "$FP" | sed 's/^/  parm: /' || true
-            fi
-          done
-
-      - name: Patch DTBO symbols, mmc0 fallback, USB peripheral mode & compile DTB
+      - name: Patch DTBO symbols, mmc0 fallback, USB DT status & compile DTB
+        env:
+          USB_DT_STATUS: ${{ inputs.usb_dt_status }}
         run: |
           set -e
           MOD_DIR="$PWD/kernel_device_modules-6.6"
@@ -127,7 +125,7 @@ jobs:
             exit 1
           }
 
-          cat > "$DTS_DIR/x6831-mt6768.dts" << 'EOF'
+          cat > "$DTS_DIR/x6831-mt6768.dts" << EOF
           #include "mt6768.dts"
           #include "x6831-mt6768-full.dtsi"
 
@@ -141,8 +139,9 @@ jobs:
               compatible = "mediatek,mt6768-mmc", "mediatek,mt6779-mmc";
           };
 
-          /* Force peripheral (ADB gadget) mode during bringup; avoid OTG/role-switch crash */
+          /* Toggle &usb status to isolate musb_hdrc module_init() vs mt_usb_probe() */
           &usb {
+              status = "${USB_DT_STATUS}";
               dr_mode = "peripheral";
               mode = <2>;
               /delete-property/ usb-role-switch;
@@ -542,11 +541,9 @@ jobs:
           # ${REL_NAME}
 
           - **Source artifact:** \`${{ inputs.artifact_name }}\` (run \`${{ inputs.artifact_run_id }}\`)
-          - **USB mode:** \`${{ inputs.usb_mode }}\`
+          - **USB mode:** \`${{ inputs.usb_mode }}\` | **\`&usb\` status:** \`${{ inputs.usb_dt_status }}\`
           - **Changes in ${VER_TAG} (TS 12):**
-            - Forced \`&usb\` to \`dr_mode = "peripheral"\` (\`mode = <2>\`, removed \`usb-role-switch\`) for safe ADB bringup
-            - Split \`musb_hdrc.ko\` vs \`musb_main.ko\` in \`usb_mode\` (default: \`tphy_musb_hdrc\`)
-            - Added \`modinfo\` parameter check for \`musb_hdrc.ko\`, \`musb_main.ko\`, and \`phy-mtk-tphy.ko\`
+            - Added \`usb_dt_status\` input (default \`disabled\`) to isolate \`musb_hdrc.ko\` \`module_init()\` vs \`mt_usb_probe()\`
             - Kept strict auto-sequential \`v\` numbering (\`max(existing releases) + 1\`)
           - **Files:** \`boot-kalashnikov-ofox-${TS_TAG}.img\`, \`boot-kalashnikov-twrp-${TS_TAG}.img\`, \`x6831-mt6768-${TS_TAG}.dtb\`
           EOF
@@ -567,3 +564,4 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --title "${{ steps.ver.outputs.release_name }}" \
             --notes-file pkg/RELEASE_NOTES.md
+
