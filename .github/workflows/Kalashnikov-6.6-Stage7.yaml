@@ -20,7 +20,7 @@ permissions:
 
 env:
   TS_NUM: "11"
-  VER_OFFSET: "22" # new workflow run #1 -> v23 (v never resets)
+  VER_OFFSET: "22" # run #8 -> v30 (v never resets)
 
 jobs:
   pre-boot-pack:
@@ -143,19 +143,7 @@ jobs:
 
           ls -lh "$OUT/x6831-mt6768.dtb"
 
-      - name: Inspect mtk-mmc & eMMC module metadata
-        run: |
-          set -e
-          for mod in mtk-mmc.ko mtk-mmc-dbg.ko mtk-mmc-wp.ko blocktag.ko mtk-sd.ko cqhci.ko; do
-            FOUND=$(find prev_artifact -name "$mod" | head -n1)
-            if [ -n "$FOUND" ]; then
-              echo "--- $mod ($FOUND) ---"
-              modinfo -F depends "$FOUND" | sed 's/^/  depends: /'
-              modinfo -F alias "$FOUND" | grep -E "^of:" | head -n 20 | sed 's/^/  alias: /' || true
-            fi
-          done
-
-      - name: Inject clean MT6768 + eMMC HS400 .ko stack & pack Header v2
+      - name: Inject clean MT6768 + eMMC HS400 (cqhci + mtk-sd) .ko stack & pack Header v2
         env:
           VER: ${{ steps.ver.outputs.ver_tag }}
           TS_TAG: ${{ steps.ver.outputs.ts_tag }}
@@ -195,7 +183,7 @@ jobs:
           print(f"Kernel: {kernel_img} ({os.path.getsize(kernel_img)} bytes)")
           print(f"Available .ko in artifact: {len(ko_map)}")
 
-          # Clean, exact MT6768 / x6831 HS400 + PMIC + basic power stack (NO wrong-SoC, UFS, FFA, or SMI-dbg)
+          # Proven MT6768/x6831 stack: cqhci + mtk-sd (NO mtk-mmc.ko which conflicts with GKI cqhci.ko!)
           target_order = [
               "aee_aed.ko",
               "clk-common.ko",
@@ -221,9 +209,7 @@ jobs:
               "mrdump.ko",
               "cqhci.ko",
               "mtk-sd.ko",
-              "mtk-mmc.ko",
               "blocktag.ko",
-              "mtk-mmc-wp.ko",
               "pmic_lbat_service.ko",
               "mt6358_battery.ko",
               "mtk_charger_algorithm_class.ko",
@@ -240,6 +226,7 @@ jobs:
           ]
 
           exclude_patterns = [
+              r"mtk-mmc",         # conflicts with GKI cqhci.ko + needs mmc_rpmb_register
               r"scpsys[-_]dummy",
               r"ffa",
               r"mcDrvModule",
@@ -333,6 +320,8 @@ jobs:
           for fn in ordered:
               sz = os.path.getsize(os.path.join("staged_ko", fn)) // 1024
               print(f"  {fn} ({sz}K)")
+
+          assert not any("mtk-mmc" in m for m in ordered), "mtk-mmc leaked!"
 
           dep_lines = []
           for fn in ordered:
@@ -486,12 +475,11 @@ jobs:
           cat > pkg/RELEASE_NOTES.md << EOF
           # ${REL_NAME}
 
-          - **Milestone:** eMMC HS400 live (\`CQHCI version 5.10\`, \`Final PAD_DS_TUNE: 0x12814\`, \`Command Queue Engine enabled\`, \`new HS400 MMC card at address 0001\`) via \`mtk-mmc.ko\`
+          - **Verified in R29:** \`mt6397-rtc\` (\`rtc0\` + system clock) and \`mtk-pmic-keys\` (\`input0\`) work cleanly
           - **Source artifact:** \`${{ inputs.artifact_name }}\` (run \`${{ inputs.artifact_run_id }}\`)
           - **Changes in ${VER_TAG}:**
-            - Promoted to **TS 11** (\`VER_OFFSET: 22\` so \`v\` continues monotonically at \`v23\`)
-            - Pruned 89-module R22 list down to clean MT6768/x6831 stack (~40 modules): placed \`mtk-mmc.ko\` right after \`mtk-sd.ko\` and kept charger/battery/TCPC/RTC/keys/efuse/devinfo basics
-            - Excluded \`ffa_v11\`, \`mcDrvModule-ffa\`, \`ufs-mediatek-*\`, \`ise_lpm\`, \`mtk-smi-dbg\`, \`mtk_dramc\`, \`mtk-dvfsrc*\`, \`scpsys-dummy\`, and wrong-SoC/wrong-PMIC modules
+            - Excluded \`mtk-mmc*\` (fixes \`Unknown symbol mmc_rpmb_register\` and \`disagrees about version of symbol cqhci_init/irq/deactivate\` seen in R29 at \`3.779s\`)
+            - Kept clean \`cqhci.ko\` + \`mtk-sd.ko\` HS400 stack alongside proven RTC, PMIC keys, charger/battery/TCPC modules
             - Kept \`--repo "\${GITHUB_REPOSITORY}"\`, \`.github/boot_base.img.gz\` + \`twrp_base.img.gz\`, duplicate-symbol guard, and \`<= 32.00 MiB\` Header v2 limit
           - **Files:** \`boot-kalashnikov-ofox-${TS_TAG}.img\`, \`boot-kalashnikov-twrp-${TS_TAG}.img\`, \`x6831-mt6768-${TS_TAG}.dtb\`
           EOF
