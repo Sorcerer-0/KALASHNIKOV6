@@ -1,0 +1,274 @@
+name: Kalashnikov-6.6-stage6
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_run_id:
+        description: "Green Stage 5 Run ID containing Image/DTB/modules"
+        required: true
+        default: "52882769556"
+        type: string
+      artifact_name:
+        description: "Artifact name to download"
+        required: true
+        default: "kalashnikov-6.6-stage5"
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  stage6-inject-and-pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out device modules repo
+        uses: actions/checkout@v4
+        with:
+          path: kernel_device_modules-6.6
+
+      - name: Install pack & strip tools
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cpio device-tree-compiler llvm python3 xz-utils
+
+      - name: Restore dt-bindings cache
+        id: dtb_cache
+        uses: actions/cache@v4
+        with:
+          path: common-6.6
+          key: dt-bindings-android15-6.6-v1
+
+      - name: Fetch dt-bindings headers (cache miss only)
+        if: steps.dtb_cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          git clone --depth=1 --filter=blob:none --sparse -b android15-6.6 \
+            https://android.googlesource.com/kernel/common common-6.6
+          cd common-6.6
+          git sparse-checkout set include/dt-bindings arch/arm64/boot/dts
+
+      - name: Download Stage 5 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.artifact_run_id }}
+          github-token: ${{ github.token }}
+          path: prev_artifact
+
+      - name: Recompile x6831-mt6768.dtb (full DTSI)
+        run: |
+          set -e
+          MOD_DIR="$PWD/kernel_device_modules-6.6"
+          DTS_DIR="$MOD_DIR/arch/arm64/boot/dts/mediatek"
+          OUT="$PWD/out/dts"
+          mkdir -p "$OUT"
+
+          test -f "$DTS_DIR/x6831-mt6768-full.dtsi" || {
+            echo "ERROR: Missing $DTS_DIR/x6831-mt6768-full.dtsi"
+            exit 1
+          }
+
+          cat > "$DTS_DIR/x6831-mt6768.dts" << 'EOF'
+          #include "mt6768.dts"
+          #include "x6831-mt6768-full.dtsi"
+          EOF
+
+          clang -E -nostdinc \
+            -I"$MOD_DIR/arch/arm64/boot/dts" \
+            -I"$DTS_DIR" \
+            -I"$MOD_DIR/include" \
+            -I"$PWD/common-6.6/include" \
+            -I"$PWD/common-6.6/arch/arm64/boot/dts" \
+            -undef -D__DTS__ -x assembler-with-cpp \
+            "$DTS_DIR/x6831-mt6768.dts" \
+            -o "$OUT/x6831-mt6768.pp.dts"
+
+          dtc -I dts -O dtb \
+            -@ \
+            -Wno-unit_address_vs_reg \
+            -Wno-avoid_unnecessary_addr_size \
+            -o "$OUT/x6831-mt6768.dtb" \
+            "$OUT/x6831-mt6768.pp.dts"
+
+          ls -lh "$OUT/x6831-mt6768.dtb"
+
+      - name: Strip essential .ko modules, inject into ramdisk, and pack Header v2
+        run: |
+          set -e
+          mkdir -p pkg/images staged_ko
+          cp out/dts/x6831-mt6768.dtb pkg/images/x6831-mt6768.dtb
+
+          # Ordered essential modules for first recovery boot (dependency order)
+          ESSENTIAL_KO=(
+            "mtk_charger_algorithm_class.ko"
+            "mtk_charger_framework.ko"
+            "mtk_battery_manager.ko"
+            "mtk_battery_oc_throttling.ko"
+            "mt6358_battery.ko"
+            "tcpc_rt1711h.ko"
+            "rt9471.ko"
+            "rt9759.ko"
+            "ilitek_i2c.ko"
+            "mt6358-accdet.ko"
+          )
+
+          : > staged_ko/modules.load
+          for ko in "${ESSENTIAL_KO[@]}"; do
+            SRC=$(find prev_artifact -name "$ko" | head -n 1 || true)
+            if [ -n "$SRC" ]; then
+              cp "$SRC" "staged_ko/$ko"
+              llvm-strip --strip-debug "staged_ko/$ko" || true
+              echo "$ko" >> staged_ko/modules.load
+              echo "Staged $(du -h "staged_ko/$ko" | cut -f1)  $ko"
+            else
+              echo "WARN: $ko not found in artifact, skipping"
+            fi
+          done
+
+          python3 - << 'PYEOF'
+          import gzip, os, shutil, struct, subprocess, tempfile
+
+          MAX_BOOT_SIZE = 33554432  # 32.00 MiB
+          PAGESIZE = 2048
+          BASE = 0x40000000
+          KERNEL_ADDR = BASE + 0x00080000    # 0x40080000
+          RAMDISK_ADDR = BASE + 0x07c80000   # 0x47c80000
+          SECOND_ADDR = 0x00000000
+          TAGS_ADDR = BASE + 0x0bc80000      # 0x4bc80000 (prevents LK mt_boot.c:538 ASSERT)
+          DTB_ADDR = BASE + 0x0bc80000       # 0x4bc80000
+          OS_VERSION = 0x18000186            # 12.0.0 / 2024-06
+          HEADER_SIZE = 1660
+          BOARD = b"CY-X6831-V7520"
+          CMDLINE = b"bootopt=64S3,32N2,64N2 buildvariant=user"
+
+          def pad(b, page=PAGESIZE):
+              rem = len(b) % page
+              return b + (b"\x00" * (page - rem) if rem else b"")
+
+          def find_kernel_bytes(root_dir):
+              for dp, _, fns in os.walk(root_dir):
+                  if "Image.gz" in fns:
+                      return open(os.path.join(dp, "Image.gz"), "rb").read()
+              for dp, _, fns in os.walk(root_dir):
+                  for fn in fns:
+                      if fn.endswith(".img"):
+                          raw = open(os.path.join(dp, fn), "rb").read()
+                          if raw[:8] == b"ANDROID!":
+                              ksize, _, _, _, _, _, _, psize = struct.unpack("<8I", raw[8:40])
+                              print(f"Extracted kernel ({ksize} bytes) from {fn}")
+                              return raw[psize:psize + ksize]
+              for dp, _, fns in os.walk(root_dir):
+                  if "Image" in fns:
+                      img_bytes = open(os.path.join(dp, "Image"), "rb").read()
+                      gz = gzip.compress(img_bytes, compresslevel=9)
+                      print(f"Compressed raw Image {len(img_bytes)} -> {len(gz)} bytes")
+                      return gz
+              raise FileNotFoundError("No Image.gz, Image, or Android boot .img found in prev_artifact")
+
+          def inject_modules_and_recompress(gz_path, staged_dir):
+              raw = gzip.open(gz_path, "rb").read()
+              assert raw[:8] == b"ANDROID!", f"Bad magic in {gz_path}"
+              ksize, _, rsize, _, _, _, _, psize = struct.unpack("<8I", raw[8:40])
+              kpages = (ksize + psize - 1) // psize
+              roff = psize + kpages * psize
+              rd = raw[roff:roff + rsize]
+              cpio_bytes = gzip.decompress(rd) if rd[:2] == b"\x1f\x8b" else rd
+
+              with tempfile.TemporaryDirectory() as tmp:
+                  # Extract existing ramdisk cpio
+                  subprocess.run(["cpio", "-idm", "--quiet"], input=cpio_bytes, cwd=tmp, check=True)
+                  mod_dst = os.path.join(tmp, "lib", "modules")
+                  os.makedirs(mod_dst, exist_ok=True)
+                  load_lines = []
+                  for fn in sorted(os.listdir(staged_dir)):
+                      if fn.endswith(".ko"):
+                          shutil.copy2(os.path.join(staged_dir, fn), os.path.join(mod_dst, fn))
+                      elif fn == "modules.load":
+                          shutil.copy2(os.path.join(staged_dir, fn), os.path.join(mod_dst, fn))
+                          load_lines = [l.strip() for l in open(os.path.join(staged_dir, fn)) if l.strip()]
+
+                  # Write init.kalashnikov_modules.rc for ordered insmod on boot
+                  rc_path = os.path.join(tmp, "init.kalashnikov_modules.rc")
+                  with open(rc_path, "w") as f:
+                      f.write("on init\n")
+                      for ko in load_lines:
+                          f.write(f"    insmod /lib/modules/{ko}\n")
+                  # Import it from init.recovery.mt6768.rc or init.rc if present
+                  for rc_cand in ["init.recovery.mt6768.rc", "init.rc"]:
+                      cand_path = os.path.join(tmp, rc_cand)
+                      if os.path.exists(cand_path):
+                          txt = open(cand_path, "r", errors="ignore").read()
+                          imp = "import /init.kalashnikov_modules.rc"
+                          if imp not in txt:
+                              with open(cand_path, "w") as f:
+                                  f.write(imp + "\n" + txt)
+                          print(f"Hooked {imp} in {rc_cand}")
+                          break
+
+                  # Repack cpio (newc) and compress with XZ (crc32)
+                  file_list = subprocess.check_output(["find", "."], cwd=tmp)
+                  new_cpio = subprocess.check_output(
+                      ["cpio", "-o", "-H", "newc", "--quiet"],
+                      input=file_list,
+                      cwd=tmp,
+                  )
+                  xz_rd = subprocess.check_output(
+                      ["xz", "--check=crc32", "-6", "-T0", "-c"],
+                      input=new_cpio,
+                  )
+                  print(f"Ramdisk injected ({len(load_lines)} ko) & XZ-packed: {len(rd)} -> {len(xz_rd)} bytes")
+                  return xz_rd
+
+          def pack_v2(kernel_bytes, ramdisk_bytes, dtb_bytes, out_path):
+              hdr = bytearray()
+              hdr += b"ANDROID!"
+              hdr += struct.pack(
+                  "<10I",
+                  len(kernel_bytes), KERNEL_ADDR,
+                  len(ramdisk_bytes), RAMDISK_ADDR,
+                  0, SECOND_ADDR,
+                  TAGS_ADDR, PAGESIZE,
+                  2, OS_VERSION,
+              )
+              hdr += BOARD.ljust(16, b"\x00")[:16]
+              hdr += CMDLINE.ljust(512, b"\x00")[:512]
+              hdr += b"\x00" * 32
+              hdr += b"\x00" * 1024
+              hdr += struct.pack("<I", 0)
+              hdr += struct.pack("<Q", 0)
+              hdr += struct.pack("<I", HEADER_SIZE)
+              hdr += struct.pack("<I", len(dtb_bytes))
+              hdr += struct.pack("<Q", DTB_ADDR)
+              assert len(hdr) == HEADER_SIZE
+
+              img = pad(bytes(hdr)) + pad(kernel_bytes) + pad(ramdisk_bytes) + pad(dtb_bytes)
+              assert len(img) <= MAX_BOOT_SIZE, f"{out_path} too large: {len(img)} > {MAX_BOOT_SIZE}"
+              with open(out_path, "wb") as f:
+                  f.write(img)
+              print(f"Packed {os.path.basename(out_path)}: tags=0x{TAGS_ADDR:x} dtb=0x{DTB_ADDR:x} total={len(img)} bytes ({len(img)/1048576:.2f} MiB)")
+
+          kernel = find_kernel_bytes("prev_artifact")
+          dtb = open("out/dts/x6831-mt6768.dtb", "rb").read()
+
+          for label, gz_path, out_name in [
+              ("OrangeFox", "kernel_device_modules-6.6/.github/boot_base.img.gz", "pkg/images/boot-kalashnikov-ofox.img"),
+              ("TWRP", "kernel_device_modules-6.6/.github/twrp_base.img.gz", "pkg/images/boot-kalashnikov-twrp.img"),
+          ]:
+              if os.path.exists(gz_path):
+                  rd = inject_modules_and_recompress(gz_path, "staged_ko")
+                  pack_v2(kernel, rd, dtb, out_name)
+              else:
+                  print(f"SKIP {label}: {gz_path} not found")
+          PYEOF
+
+      - name: Upload Stage 6 images
+        uses: actions/upload-artifact@v4
+        with:
+          name: kalashnikov-6.6-stage6
+          path: pkg/images/
+          retention-days: 14
