@@ -30,7 +30,7 @@ jobs:
     steps:
       - name: Compute monotonic version (never resets)
         run: |
-          VER_NUM=$(( ${VER_OFFSET} +${{ github.run_number }} ))
+          VER_NUM=$(( ${VER_OFFSET} + ${{ github.run_number }} ))
           echo "VER_NUM=${VER_NUM}" >> "$GITHUB_ENV"
           echo "VER=v${VER_NUM}" >> "$GITHUB_ENV"
           echo "TS_TAG=ts${TS_NUM}-v${VER_NUM}" >> "$GITHUB_ENV"
@@ -370,4 +370,109 @@ jobs:
                       cand_path = os.path.join(tmp, rc_cand)
                       if os.path.exists(cand_path):
                           txt = open(cand_path, "r", errors="ignore").read()
-                          imp =
+                          imp = "import /init.kalashnikov_modules.rc"
+                          if imp not in txt:
+                              with open(cand_path, "w") as f:
+                                  f.write(imp + "\n" + txt)
+                          print(f"Hooked {imp} in {rc_cand}")
+                          break
+
+                  file_list = subprocess.check_output(["find", "."], cwd=tmp)
+                  new_cpio = subprocess.check_output(
+                      ["cpio", "-o", "-H", "newc", "--quiet"],
+                      input=file_list,
+                      cwd=tmp,
+                  )
+                  xz_rd = subprocess.check_output(
+                      ["xz", "--check=crc32", "-6", "-T0", "-c"],
+                      input=new_cpio,
+                  )
+                  print(f"Ramdisk injected ({len(load_lines)} ko) & XZ-packed: {len(rd)} -> {len(xz_rd)} bytes")
+                  return xz_rd
+
+          def pack_v2(kernel_bytes, ramdisk_bytes, dtb_bytes, out_path):
+              hdr = bytearray()
+              hdr += b"ANDROID!"
+              hdr += struct.pack(
+                  "<10I",
+                  len(kernel_bytes), KERNEL_ADDR,
+                  len(ramdisk_bytes), RAMDISK_ADDR,
+                  0, SECOND_ADDR,
+                  TAGS_ADDR, PAGESIZE,
+                  2, OS_VERSION,
+              )
+              hdr += BOARD.ljust(16, b"\x00")[:16]
+              hdr += CMDLINE.ljust(512, b"\x00")[:512]
+              hdr += b"\x00" * 32
+              hdr += b"\x00" * 1024
+              hdr += struct.pack("<I", 0)
+              hdr += struct.pack("<Q", 0)
+              hdr += struct.pack("<I", HEADER_SIZE)
+              hdr += struct.pack("<I", len(dtb_bytes))
+              hdr += struct.pack("<Q", DTB_ADDR)
+              assert len(hdr) == HEADER_SIZE
+
+              img = pad(bytes(hdr)) + pad(kernel_bytes) + pad(ramdisk_bytes) + pad(dtb_bytes)
+              assert len(img) <= MAX_BOOT_SIZE, f"{out_path} too large: {len(img)} > {MAX_BOOT_SIZE}"
+              with open(out_path, "wb") as f:
+                  f.write(img)
+              print(f"Packed {os.path.basename(out_path)}: total={len(img)} bytes ({len(img)/1048576:.2f} MiB)")
+
+          kernel = find_kernel_bytes("prev_artifact")
+          fdt = open("out/dts/x6831-mt6768.dtb", "rb").read()
+          dtb_table = wrap_dt_table(fdt)
+
+          for base_name, out_path in [
+              ("boot_base.img.gz", f"pkg/images/boot-kalashnikov-ofox-{TS_TAG}.img"),
+              ("twrp_base.img.gz", f"pkg/images/boot-kalashnikov-twrp-{TS_TAG}.img"),
+          ]:
+              matches = [os.path.join(dp, base_name) for dp, _, fns in os.walk("kernel_device_modules-6.6") if base_name in fns]
+              if not matches:
+                  print(f"WARN: {base_name} not found, skipping")
+                  continue
+              rd_xz = inject_modules_and_recompress(matches[0], "staged_ko")
+              pack_v2(kernel, rd_xz, dtb_table, out_path)
+          PYEOF
+
+      - name: Generate Release Notes & CHANGELOG
+        env:
+          SRC_RUN_ID: ${{ inputs.artifact_run_id }}
+        run: |
+          cat > pkg/RELEASE_NOTES.md << EOF
+          # Kalashnikov KV 6.6 Pre-Boot TS ${TS_NUM} (${VER})
+
+          ## Milestone Reached (Stage 7 Run \`${SRC_RUN_ID}\`)
+          - Built **all 4 previously missing MT6768 eMMC bringup drivers** cleanly (\`Modules build exit code: 0\`, \`755 .ko\`):
+            - \`clk-mt6768.ko\` & \`clk-mt6768-pg.ko\`
+            - \`pinctrl-mt6768.ko\`
+            - \`mt6358-regulator.ko\` (\`vemc\` rail for \`11230000.mmc\`)
+            - \`mt6397.ko\`
+
+          ## Changes in TS ${TS_NUM} (${VER})
+          - Switched pack source to Stage 7 artifact \`kalashnikov-kv66-ts9-v1\` (run \`${SRC_RUN_ID}\`).
+          - Injected full MT6768 eMMC dependency stack in Stock 4.19.191 bringup order: \`clk-mt6768\` -> \`pinctrl-mt6768\` -> \`mtk-pmic-wrap\` -> \`mt6397\` -> \`mt6358-regulator\` -> \`mtk-scpsys-mt6768\` -> \`mrdump\` -> \`cqhci\` -> \`mtk-sd\`.
+          - Kept \`&mmc0\` \`compatible = "mediatek,mt6768-mmc", "mediatek,mt6779-mmc";\`, 50/50 DTBO symbols, and Header v2 (\`<= 32 MiB\`).
+          - Monotonic versioning enabled (\`VER_OFFSET=16\` -> never resets).
+
+          ## Safety Notes
+          - Keep a backup of your working \`boot_a.img\` before flashing.
+          - Flash only one slot (never \`boot_a\` and \`boot_b\` together).
+          - Unplug charger on first test boot.
+          EOF
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kalashnikov-kv66-${{ env.TS_TAG }}
+          path: pkg/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: kalashnikov-${{ env.TS_TAG }}
+          name: Kalashnikov KV 6.6 Pre-Boot TS ${{ env.TS_NUM }} (${{ env.VER }})
+          body_path: pkg/RELEASE_NOTES.md
+          prerelease: true
+          files: |
+            pkg/images/*.img
+            pkg/images/*.dtb
