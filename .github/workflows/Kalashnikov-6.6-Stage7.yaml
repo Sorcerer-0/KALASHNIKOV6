@@ -14,11 +14,13 @@ on:
         default: "kalashnikov-kv66-ts9-v1"
         type: string
       usb_mode:
-        description: "USB module set to inject (for isolating 12s screen-off)"
+        description: "USB module set to inject (peripheral-only & musb_hdrc split)"
         required: true
-        default: "tphy_musb"
+        default: "tphy_musb_hdrc"
         type: choice
         options:
+          - tphy_musb_hdrc
+          - musb_hdrc_only
           - tphy_musb
           - musb_only
           - tphy_only
@@ -100,7 +102,19 @@ jobs:
           github-token: ${{ github.token }}
           path: prev_artifact
 
-      - name: Patch DTBO symbols (50/50), bind mmc0 to mtk-sd & compile DTB
+      - name: Inspect musb_hdrc & musb_main parameters
+        run: |
+          set -e
+          for m in musb_hdrc.ko musb_main.ko phy-mtk-tphy.ko; do
+            FP=$(find prev_artifact -name "$m" | head -n 1 || true)
+            if [ -n "$FP" ]; then
+              echo "=== $m ==="
+              modinfo -F depends "$FP" | sed 's/^/  depends: /' || true
+              modinfo -F parm "$FP" | sed 's/^/  parm: /' || true
+            fi
+          done
+
+      - name: Patch DTBO symbols, mmc0 fallback, USB peripheral mode & compile DTB
         run: |
           set -e
           MOD_DIR="$PWD/kernel_device_modules-6.6"
@@ -125,6 +139,13 @@ jobs:
           &mmc0 {
               status = "okay";
               compatible = "mediatek,mt6768-mmc", "mediatek,mt6779-mmc";
+          };
+
+          /* Force peripheral (ADB gadget) mode during bringup; avoid OTG/role-switch crash */
+          &usb {
+              dr_mode = "peripheral";
+              mode = <2>;
+              /delete-property/ usb-role-switch;
           };
 
           &mt6358regulator {
@@ -257,12 +278,14 @@ jobs:
               "mtk_pd_charging.ko",
           ]
 
-          usb_mode = os.environ.get("USB_MODE", "tphy_musb")
+          usb_mode = os.environ.get("USB_MODE", "tphy_musb_hdrc")
           usb_sets = {
               "none": [],
               "tphy_only": ["phy-mtk-tphy.ko"],
-              "musb_only": ["musb_hdrc.ko", "musb_main.ko"],
               "extcon_only": ["extcon-mtk-usb.ko"],
+              "musb_hdrc_only": ["musb_hdrc.ko"],
+              "tphy_musb_hdrc": ["phy-mtk-tphy.ko", "musb_hdrc.ko"],
+              "musb_only": ["musb_hdrc.ko", "musb_main.ko"],
               "tphy_musb": ["phy-mtk-tphy.ko", "musb_hdrc.ko", "musb_main.ko"],
               "all": ["phy-mtk-tphy.ko", "musb_hdrc.ko", "musb_main.ko", "extcon-mtk-usb.ko"],
           }
@@ -521,8 +544,9 @@ jobs:
           - **Source artifact:** \`${{ inputs.artifact_name }}\` (run \`${{ inputs.artifact_run_id }}\`)
           - **USB mode:** \`${{ inputs.usb_mode }}\`
           - **Changes in ${VER_TAG} (TS 12):**
-            - Added selectable \`usb_mode\` input to isolate the 12s screen-off regression from \`v57\`
-            - Default \`tphy_musb\` drops \`extcon-mtk-usb.ko\` while keeping \`phy-mtk-tphy.ko\`, \`musb_hdrc.ko\`, \`musb_main.ko\`
+            - Forced \`&usb\` to \`dr_mode = "peripheral"\` (\`mode = <2>\`, removed \`usb-role-switch\`) for safe ADB bringup
+            - Split \`musb_hdrc.ko\` vs \`musb_main.ko\` in \`usb_mode\` (default: \`tphy_musb_hdrc\`)
+            - Added \`modinfo\` parameter check for \`musb_hdrc.ko\`, \`musb_main.ko\`, and \`phy-mtk-tphy.ko\`
             - Kept strict auto-sequential \`v\` numbering (\`max(existing releases) + 1\`)
           - **Files:** \`boot-kalashnikov-ofox-${TS_TAG}.img\`, \`boot-kalashnikov-twrp-${TS_TAG}.img\`, \`x6831-mt6768-${TS_TAG}.dtb\`
           EOF
