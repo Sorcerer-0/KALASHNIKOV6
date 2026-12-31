@@ -204,7 +204,7 @@ jobs:
           OS_VERSION = 0x18000186           # 12.0.0 / 2024-06
           HEADER_SIZE = 1660
           BOARD = b""
-          CMDLINE = b""
+          CMDLINE = b"bootopt=64S3,32N2,64N2"
           BUILD_NUM = os.environ.get("BUILD_NUM", "0")
 
           def pad(b, page=PAGESIZE):
@@ -310,7 +310,7 @@ jobs:
               assert len(img) <= MAX_BOOT_SIZE, f"{out_path} too large: {len(img)} > {MAX_BOOT_SIZE}"
               with open(out_path, "wb") as f:
                   f.write(img)
-              print(f"Packed {os.path.basename(out_path)}: tags=0x{TAGS_ADDR:x} dtb=0x{DTB_ADDR:x} dtb_magic=0x{struct.unpack('>I', dtb_bytes[:4])[0]:08x} total={len(img)} bytes ({len(img)/1048576:.2f} MiB)")
+              print(f"Packed {os.path.basename(out_path)}: tags=0x{TAGS_ADDR:x} dtb=0x{DTB_ADDR:x} cmdline={CMDLINE!r} dtb_magic=0x{struct.unpack('>I', dtb_bytes[:4])[0]:08x} total={len(img)} bytes ({len(img)/1048576:.2f} MiB)")
 
           kernel = find_kernel_bytes("prev_artifact")
           fdt = open("out/dts/x6831-mt6768.dtb", "rb").read()
@@ -342,14 +342,14 @@ jobs:
           cat > pkg/RELEASE_NOTES.md << EOF
           # Kalashnikov 6.6 Pre-Boot Stage 6 (b${BUILD_NUM})
 
-          ## Progress Verified from b6 & R6.6 Logs
-          - **10/10 essential \`.ko\` injected** from Stage 4 (\`${SRC_RUN_ID}\` / \`mtk-6.6-stage4\`).
-          - **47/50 stock \`dtbo_0.dts\` symbols matched** cleanly.
-          - **Remaining 3 missing symbols fixed in b${BUILD_NUM}:** \`mt_pmic_vsim1_ldo_reg\`, \`mt_pmic_vsim2_ldo_reg\`, and \`ocp81375\`.
+          ## Verified Progress from R6.7 (b7)
+          - **\`ufdt_apply_overlay()\` PASSED:** Zero missing symbol errors in \`R6.7\` \`expdb.img\`.
+          - **\`CMDLINE overflow\` ELIMINATED:** LK jumped cleanly to \`0x40080000\` with \`x2=0x4bc80000\`.
+          - **New Error Caught in GZ/EL2:** \`boot linux-32 via EL2, mode=0x1d3\` caused \`HSR_EC_INSTR_ABORT_CURR_EL\` (\`PC: 0x200\`) because empty \`CMDLINE\` removed \`bootopt=64S3,32N2,64N2\`.
 
-          ## Fixes in b${BUILD_NUM}
-          - Added \`mt_pmic_vsim1_ldo_reg: ldo_vsim1\`, \`mt_pmic_vsim2_ldo_reg: ldo_vsim2\` under \`&mt6358regulator\`, and root \`ocp81375\` node directly in \`x6831-mt6768.dts\` before \`clang -E\` + \`dtc -@\`.
-          - Targets **50/50** stock \`dtbo_0.dts\` \`__fixups__\` symbol match to eliminate \`ufdt_apply_overlay()\` failure.
+          ## Fix in b${BUILD_NUM}
+          - Restored minimal \`CMDLINE = b"bootopt=64S3,32N2,64N2"\` (22 bytes) so LK/GZ boots the kernel in **64-bit ARM64 (`linux-64`)** mode.
+          - Keeps **50/50** stock \`dtbo_0.dts\` symbols and **10/10 essential \`.ko\`** from Stage 4 (\`${SRC_RUN_ID}\`).
 
           ## Safety Notes
           - Back up working \`boot_a.img\` before flashing.
