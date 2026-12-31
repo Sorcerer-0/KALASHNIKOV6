@@ -564,4 +564,3 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --title "${{ steps.ver.outputs.release_name }}" \
             --notes-file pkg/RELEASE_NOTES.md
-
