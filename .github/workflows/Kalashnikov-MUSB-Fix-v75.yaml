@@ -1,4 +1,4 @@
-name: Kalashnikov-MUSB-Fix-v74
+name: Kalashnikov-MUSB-Fix-v75
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ permissions:
   actions: read
 
 jobs:
-  fix-musb-irq-v74:
+  fix-musb-irq-v75:
     runs-on: ubuntu-latest
     steps:
       - name: Compute monotonic version (regular release, no prerelease)
@@ -37,7 +37,7 @@ jobs:
         with:
           path: ack/kernel_device_modules-6.6
 
-      - name: Patch mt_usb_interrupt in musb_core.c (clean generic_interrupt without INTRUSB pre-read)
+      - name: Patch musb_core.c (enable-reg dump, faster idle poll, one-shot softconnect bounce)
         working-directory: ack/kernel_device_modules-6.6
         run: |
           python3 - << 'PYEOF'
@@ -62,30 +62,41 @@ jobs:
           \tif (status == IRQ_NONE) {
           \t\tstatic int ev_cnt;
           \t\tstatic int idle_cnt;
+          \t\tstatic int post_ready_dumped;
 
-          \t\t/* Do NOT pre-read MUSB_INTRUSB/TX/RX (read-to-clear!) before generic_interrupt */
           \t\tspin_lock_irqsave(&musb->lock, flags);
           \t\ttmp_status = generic_interrupt(irq, musb);
           \t\tspin_unlock_irqrestore(&musb->lock, flags);
 
           \t\tif (tmp_status != IRQ_NONE) {
           \t\t\tif (ev_cnt < 25) {
-          \t\t\t\tDBG(0, "GEN_EV[%d] devctl=0x%x pwr=0x%x raw_l1=0x%x\\n",
+          \t\t\t\tDBG(0, "GEN_EV[%d] devctl=0x%x pwr=0x%x raw_l1=0x%x usbe=0x%x txe=0x%x rxe=0x%x\\n",
           \t\t\t\t    ev_cnt,
           \t\t\t\t    musb_readb(musb->mregs, MUSB_DEVCTL),
           \t\t\t\t    musb_readb(musb->mregs, MUSB_POWER),
-          \t\t\t\t    musb_readl(musb->mregs, USB_L1INTS));
+          \t\t\t\t    musb_readl(musb->mregs, USB_L1INTS),
+          \t\t\t\t    musb_readb(musb->mregs, MUSB_INTRUSBE),
+          \t\t\t\t    musb_readw(musb->mregs, MUSB_INTRTXE),
+          \t\t\t\t    musb_readw(musb->mregs, MUSB_INTRRXE));
           \t\t\t\tev_cnt++;
           \t\t\t}
           \t\t} else {
           \t\t\tidle_cnt++;
-          \t\t\tif (idle_cnt == 1000 || idle_cnt == 10000) {
-          \t\t\t\tDBG(0, "GEN_IDLE=%d devctl=0x%x raw_l1=0x%x\\n",
-          \t\t\t\t    idle_cnt,
+          \t\t\tif (idle_cnt == 1 || idle_cnt == 5000 || idle_cnt == 20000 ||
+          \t\t\t    (musb->is_ready && !post_ready_dumped)) {
+          \t\t\t\tif (musb->is_ready && !post_ready_dumped)
+          \t\t\t\t\tpost_ready_dumped = 1;
+          \t\t\t\tDBG(0, "MUSB_STAT cnt=%d ready=%d host=%d pwr=0x%x devctl=0x%x l1=0x%x l1m=0x%x usbe=0x%x txe=0x%x rxe=0x%x\\n",
+          \t\t\t\t    idle_cnt, musb->is_ready, musb->is_host,
+          \t\t\t\t    musb_readb(musb->mregs, MUSB_POWER),
           \t\t\t\t    musb_readb(musb->mregs, MUSB_DEVCTL),
-          \t\t\t\t    musb_readl(musb->mregs, USB_L1INTS));
+          \t\t\t\t    musb_readl(musb->mregs, USB_L1INTS),
+          \t\t\t\t    musb_readl(mtk_musb->mregs, USB_L1INTM),
+          \t\t\t\t    musb_readb(musb->mregs, MUSB_INTRUSBE),
+          \t\t\t\t    musb_readw(musb->mregs, MUSB_INTRTXE),
+          \t\t\t\t    musb_readw(musb->mregs, MUSB_INTRRXE));
           \t\t\t}
-          \t\t\tusleep_range(200, 500);
+          \t\t\tusleep_range(50, 100);
           \t\t}
           \t\tstatus = IRQ_HANDLED;
           \t}
@@ -94,6 +105,31 @@ jobs:
 
           assert old in src, "Expected mt_usb_interrupt tail block not found!"
           src = src.replace(old, new, 1)
+
+          # Optional one-shot SOFTCONN bounce when do_connection_work hits "do nothing, usb_on:1, power:1"
+          old_dcw = 'DBG(0, "do nothing, usb_on:%d, power:%d\\n", usb_on, mtk_musb->power);'
+          new_dcw = """DBG(0, "do nothing, usb_on:%d, power:%d\\n", usb_on, mtk_musb->power);
+          \t\t{
+          \t\t\tstatic int bounced;
+          \t\t\tif (!bounced && usb_on && mtk_musb->power && mtk_musb->is_ready) {
+          \t\t\t\tu8 pwr;
+          \t\t\t\tbounced = 1;
+          \t\t\t\tDBG(0, "SOFTCONN_BOUNCE start\\n");
+          \t\t\t\tpwr = musb_readb(mtk_musb->mregs, MUSB_POWER);
+          \t\t\t\tmusb_writeb(mtk_musb->mregs, MUSB_POWER, pwr & ~MUSB_POWER_SOFTCONN);
+          \t\t\t\tmsleep(150);
+          \t\t\t\tpwr = musb_readb(mtk_musb->mregs, MUSB_POWER);
+          \t\t\t\tmusb_writeb(mtk_musb->mregs, MUSB_POWER, pwr | MUSB_POWER_SOFTCONN | MUSB_POWER_HSENAB);
+          \t\t\t\tDBG(0, "SOFTCONN_BOUNCE done pwr=0x%x\\n", musb_readb(mtk_musb->mregs, MUSB_POWER));
+          \t\t\t}
+          \t\t}"""
+
+          if old_dcw in src:
+              src = src.replace(old_dcw, new_dcw, 1)
+              print("Patched do_connection_work SOFTCONN_BOUNCE.")
+          else:
+              print("Note: exact do_connection_work string not matched; skipped SOFTCONN_BOUNCE.")
+
           with open(path, "w") as f:
               f.write(src)
           print("Patched mt_usb_interrupt() successfully.")
@@ -273,7 +309,7 @@ jobs:
           make_latest: "true"
           body: |
             - Base: `kalashnikov-ts12-v69` (`boot-kalashnikov-ofox-ts12-v69.img`)
-            - Fix: Call `generic_interrupt()` directly when `status == IRQ_NONE` without pre-reading/clearing `MUSB_INTRUSB`, log `GEN_EV[0..24]` on real USB events, and sleep `200..500 us` only when idle.
+            - Fix: Dump safe MUSB enable registers (`INTRUSBE`/`TXE`/`RXE`/`POWER`/`DEVCTL`/`L1INTS`/`L1INTM`) before & after `adbd`, poll idle at `50..100 us`, and bounce `MUSB_POWER_SOFTCONN` once when `do_connection_work` sees `usb_on:1, power:1`.
             - Status: Compiled in CI only — not yet tested on X6831 hardware.
             - Reminder: backup `boot_a.img`, flash ONLY `boot_a`, unplug charger on first test boot, never touch `preloader`/`lk`/`nvram`.
           files: work/out/*.img
