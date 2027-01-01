@@ -1,0 +1,332 @@
+name: Kalashnikov-MUSB-Fix-v71
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  TAG_BASE: kalashnikov-ts12-v64
+  TAG_STAGE7: kalashnikov-ts12-v68-stage7
+  RELEASE_TAG: kalashnikov-ts12-v71
+  RELEASE_TITLE: "Kalashnikov KV 6.6 Pre-Boot TS 12 (v71)"
+  ARCH: arm64
+  SUBARCH: arm64
+  LOCALVERSION: "-4k"
+
+jobs:
+  build-and-pack-v71:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            bc bison build-essential cpio flex libssl-dev libelf-dev \
+            libncurses-dev dwarves python3 zstd xz-utils lz4 device-tree-compiler \
+            cpio gzip curl jq git clang lld llvm
+
+      - name: Download base boot image (v64) and Stage 7 modules (v68)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work/base work/stage7 work/out
+          gh release download "${TAG_BASE}" --dir work/base --clobber
+          gh release download "${TAG_STAGE7}" --dir work/stage7 --clobber
+          ls -lh work/base work/stage7
+
+      - name: Locate kernel source and modules tree
+        id: paths
+        run: |
+          KSRC="$(pwd)"
+          if [ -d "kernel_device_modules-6.6/drivers/misc/mediatek/usb/usb20" ]; then
+            MROOT="kernel_device_modules-6.6"
+          elif [ -d "drivers/misc/mediatek/usb/usb20" ]; then
+            MROOT="."
+          else
+            echo "ERROR: drivers/misc/mediatek/usb/usb20 not found"
+            exit 1
+          fi
+          MUSB_CORE="${MROOT}/drivers/misc/mediatek/usb/usb20/musb_core.c"
+          SIP_HDR="${MROOT}/include/linux/soc/mediatek/mtk_sip_svc.h"
+          echo "ksrc=${KSRC}" >> "$GITHUB_OUTPUT"
+          echo "mroot=${MROOT}" >> "$GITHUB_OUTPUT"
+          echo "musb_core=${MUSB_CORE}" >> "$GITHUB_OUTPUT"
+          echo "sip_hdr=${SIP_HDR}" >> "$GITHUB_OUTPUT"
+          ls -lh "${MUSB_CORE}" "${SIP_HDR}" || true
+
+      - name: Patch mt_usb_interrupt for L1INTS 0x100 isolation & EP0 tracing
+        run: |
+          python3 - << 'PY'
+          from pathlib import Path
+
+          p = Path("${{ steps.paths.outputs.musb_core }}")
+          src = p.read_text()
+
+          # Find mt_usb_interrupt function
+          marker = "irqreturn_t mt_usb_interrupt("
+          idx = src.find(marker)
+          if idx == -1:
+              raise SystemExit("ERROR: mt_usb_interrupt not found in musb_core.c")
+
+          # Find function opening brace and matching closing brace
+          brace_start = src.find("{", idx)
+          depth = 0
+          brace_end = -1
+          for i in range(brace_start, len(src)):
+              if src[i] == "{":
+                  depth += 1
+              elif src[i] == "}":
+                  depth -= 1
+                  if depth == 0:
+                      brace_end = i
+                      break
+
+          if brace_end == -1:
+              raise SystemExit("ERROR: matching brace not found for mt_usb_interrupt")
+
+          new_fn = """irqreturn_t mt_usb_interrupt(int irq, void *__hci)
+          {
+              unsigned long flags;
+              irqreturn_t retval = IRQ_NONE;
+              struct musb *musb = __hci;
+              u32 usb_l1_ints, raw_l1, mask_l1, pol_l1;
+              u8 intrusb = 0, intrusbe = 0, devctl = 0, power = 0;
+              u16 intrtx = 0, intrrx = 0;
+              static int l1_log_cnt;
+              static int total_irq_cnt;
+              static int w1c_tried;
+
+              if (!musb || !mtk_musb || !musb->mregs || !mtk_musb->mregs)
+                  return IRQ_NONE;
+
+              spin_lock_irqsave(&musb->lock, flags);
+
+              raw_l1 = musb_readl(musb->mregs, USB_L1INTS);
+              mask_l1 = musb_readl(mtk_musb->mregs, USB_L1INTM);
+              pol_l1 = musb_readl(mtk_musb->mregs, USB_L1INTP);
+              usb_l1_ints = raw_l1 & mask_l1;
+
+              total_irq_cnt++;
+              if (total_irq_cnt == 100 || total_irq_cnt == 1000 || total_irq_cnt == 10000) {
+                  DBG(0, "IRQ_CNT=%d raw_l1=0x%x mask=0x%x pol=0x%x\\n",
+                      total_irq_cnt, raw_l1, mask_l1, pol_l1);
+              }
+
+              intrusb = musb_readb(musb->mregs, MUSB_INTRUSB);
+              intrusbe = musb_readb(musb->mregs, MUSB_INTRUSBE);
+              intrtx = musb_readw(musb->mregs, MUSB_INTRTX);
+              intrrx = musb_readw(musb->mregs, MUSB_INTRRX);
+              devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
+              power = musb_readb(musb->mregs, MUSB_POWER);
+
+              if (!usb_l1_ints && !intrusb && !intrtx && !intrrx) {
+                  if (l1_log_cnt < 10) {
+                      DBG(0, "UNMASKED_L1[%d] raw_l1=0x%x mask=0x%x pol=0x%x intrusb=0x%x intrusbe=0x%x tx=0x%x rx=0x%x devctl=0x%x pwr=0x%x\\n",
+                          l1_log_cnt, raw_l1, mask_l1, pol_l1, intrusb, intrusbe, intrtx, intrrx, devctl, power);
+                      l1_log_cnt++;
+                  }
+                  if ((raw_l1 & ~mask_l1) && !w1c_tried) {
+                      u32 after_l1;
+                      w1c_tried = 1;
+                      musb_writel(musb->mregs, USB_L1INTS, raw_l1 & ~mask_l1);
+                      after_l1 = musb_readl(musb->mregs, USB_L1INTS);
+                      DBG(0, "L1_W1C_TEST before=0x%x after=0x%x mask=0x%x pol=0x%x\\n",
+                          raw_l1, after_l1, mask_l1, pol_l1);
+                  }
+                  /* Do NOT call generic_interrupt() when no MUSB/L1M bit is active */
+                  spin_unlock_irqrestore(&musb->lock, flags);
+                  return IRQ_HANDLED;
+              }
+
+              if ((usb_l1_ints & TX_INT_STATUS) || (usb_l1_ints & RX_INT_STATUS)
+                  || (usb_l1_ints & USBCOM_INT_STATUS)
+                  || (usb_l1_ints & QINT_STATUS)
+                  || intrusb || intrtx || intrrx) {
+                  musb->int_usb = intrusb;
+                  musb->int_tx = intrtx;
+                  musb->int_rx = intrrx;
+                  if (intrusb || intrtx || intrrx) {
+                      static int ev_log_cnt;
+                      if (ev_log_cnt < 25) {
+                          DBG(0, "MUSB_EV[%d] l1=0x%x raw=0x%x usb=0x%x tx=0x%x rx=0x%x devctl=0x%x pwr=0x%x\\n",
+                              ev_log_cnt, usb_l1_ints, raw_l1, intrusb, intrtx, intrrx, devctl, power);
+                          ev_log_cnt++;
+                      }
+                  }
+                  retval = musb_interrupt(musb);
+              }
+
+              if (usb_l1_ints & DMA_INT_STATUS) {
+                  if (musb->dma_controller && musb->dma_controller->channel_alloc) {
+                      retval = IRQ_HANDLED;
+                  }
+                  dma_controller_irq(musb->dma_controller);
+              }
+
+              spin_unlock_irqrestore(&musb->lock, flags);
+              return IRQ_HANDLED;
+          }"""
+
+          # Preserve original DMA call if dma_controller_irq symbol differs
+          orig_fn = src[idx:brace_end + 1]
+          dma_block_idx = orig_fn.find("if (usb_l1_ints & DMA_INT_STATUS)")
+          if dma_block_idx != -1:
+              dma_end = orig_fn.find("}", dma_block_idx)
+              if dma_end != -1:
+                  orig_dma_block = orig_fn[dma_block_idx:dma_end + 1]
+                  new_fn = new_fn.replace(
+                      """    if (usb_l1_ints & DMA_INT_STATUS) {
+                  if (musb->dma_controller && musb->dma_controller->channel_alloc) {
+                      retval = IRQ_HANDLED;
+                  }
+                  dma_controller_irq(musb->dma_controller);
+              }""",
+                      "    " + orig_dma_block.replace("\n", "\n    ")
+                  )
+
+          updated = src[:idx] + new_fn + src[brace_end + 1:]
+          p.write_text(updated)
+          print("Successfully patched mt_usb_interrupt in", p)
+          PY
+
+      - name: Rebuild musb_hdrc.ko only
+        run: |
+          set -euo pipefail
+          OUT="$(pwd)/out"
+          mkdir -p "$OUT"
+          export LLVM=1
+          export LLVM_IAS=1
+
+          # Use base config if present in repo
+          CFG="$(ls arch/arm64/configs/*x6831* arch/arm64/configs/*defconfig 2>/dev/null | head -n 1 || true)"
+          if [ -z "$CFG" ]; then
+            echo "ERROR: No defconfig found in arch/arm64/configs/"
+            ls -la arch/arm64/configs/
+            exit 1
+          fi
+          make O="$OUT" ARCH=arm64 "$(basename "$CFG")"
+          scripts/config --file "$OUT/.config" --set-str LOCALVERSION "$LOCALVERSION"
+          scripts/config --file "$OUT/.config" --module NOP_USB_XCEIV
+          make O="$OUT" ARCH=arm64 olddefconfig
+          make O="$OUT" ARCH=arm64 -j"$(nproc)" modules_prepare
+
+          SIP_HDR="${{ steps.paths.outputs.sip_hdr }}"
+          EXTRA_CFLAGS=""
+          if [ -f "$SIP_HDR" ]; then
+            EXTRA_CFLAGS="-include $(pwd)/${SIP_HDR}"
+          fi
+
+          make O="$OUT" ARCH=arm64 -j"$(nproc)" \
+            M="${{ steps.paths.outputs.mroot }}/drivers/misc/mediatek/usb/usb20" \
+            KBUILD_MODPOST_WARN=1 \
+            EXTRA_CFLAGS="${EXTRA_CFLAGS}" \
+            modules
+
+          BUILT_KO="$(find "$OUT" "${{ steps.paths.outputs.mroot }}/drivers/misc/mediatek/usb/usb20" -name 'musb_hdrc.ko' | head -n 1)"
+          if [ -z "$BUILT_KO" ]; then
+            echo "ERROR: musb_hdrc.ko not built!"
+            exit 1
+          fi
+          cp -v "$BUILT_KO" work/out/musb_hdrc.ko
+          modinfo work/out/musb_hdrc.ko | grep -E "filename|vermagic|depends"
+
+      - name: Repack boot-kalashnikov-ofox-ts12-v71.img
+        run: |
+          set -euo pipefail
+          BASE_IMG="$(find work/base -name '*.img' | head -n 1)"
+          if [ -z "$BASE_IMG" ]; then
+            echo "ERROR: Base boot image not found in work/base"
+            ls -la work/base
+            exit 1
+          fi
+          echo "Using base image: $BASE_IMG"
+
+          # Clone magiskboot or use python/cpio unpacker if available
+          if ! command -v magiskboot >/dev/null 2>&1; then
+            echo "Fetching magiskboot..."
+            curl -sL "https://raw.githubusercontent.com/osm0sis/AnyKernel3/master/tools/magiskboot" -o /tmp/magiskboot || true
+            chmod +x /tmp/magiskboot || true
+          fi
+
+          mkdir -p work/repack work/ramdisk
+          cp "$BASE_IMG" work/repack/boot.img
+          cd work/repack
+
+          /tmp/magiskboot unpack boot.img
+          mkdir -p ../ramdisk
+          cd ../ramdisk
+          cpio -idmv < ../repack/ramdisk.cpio
+
+          # Locate phy-generic.ko in stage7 release if available
+          PHY_KO="$(find ../../work/stage7 -name 'phy-generic.ko' 2>/dev/null | head -n 1 || true)"
+          if [ -z "$PHY_KO" ]; then
+            TAR_FILE="$(find ../../work/stage7 -name '*.tar*' -o -name '*.zip' | head -n 1 || true)"
+            if [ -n "$TAR_FILE" ]; then
+              mkdir -p /tmp/s7_ext
+              case "$TAR_FILE" in
+                *.zip) unzip -q -o "$TAR_FILE" "*phy-generic.ko" -d /tmp/s7_ext || true ;;
+                *.tar*) tar -xf "$TAR_FILE" -C /tmp/s7_ext --wildcards "*phy-generic.ko" || true ;;
+              esac
+              PHY_KO="$(find /tmp/s7_ext -name 'phy-generic.ko' | head -n 1 || true)"
+            fi
+          fi
+
+          # Replace musb_hdrc.ko and ensure phy-generic.ko exists in ramdisk modules dir
+          TARGET_DIR="$(find . -name 'musb_hdrc.ko' -exec dirname {} \; | head -n 1)"
+          if [ -z "$TARGET_DIR" ]; then
+            echo "ERROR: musb_hdrc.ko not found inside v64 ramdisk"
+            exit 1
+          fi
+          echo "Replacing musb_hdrc.ko in: $TARGET_DIR"
+          cp -v ../../work/out/musb_hdrc.ko "$TARGET_DIR/musb_hdrc.ko"
+          if [ -n "$PHY_KO" ] && [ ! -f "$TARGET_DIR/phy-generic.ko" ]; then
+            cp -v "$PHY_KO" "$TARGET_DIR/phy-generic.ko"
+          fi
+
+          # Ensure init.recovery.usb.rc or init rc loads phy-generic.ko before musb_hdrc.ko
+          RC_FILE="$(grep -rl 'musb_hdrc.ko' . 2>/dev/null | head -n 1 || true)"
+          if [ -n "$RC_FILE" ]; then
+            echo "Checked RC file: $RC_FILE"
+            grep -nE "phy-generic|musb_hdrc|musb_main" "$RC_FILE" || true
+            if ! grep -q "phy-generic.ko" "$RC_FILE"; then
+              sed -i 's|^\([[:space:]]*\)insmod \(.*\)musb_hdrc\.ko|\1insmod \2phy-generic.ko\n\1insmod \2musb_hdrc.ko|' "$RC_FILE"
+            fi
+          fi
+
+          find . | cpio -o -H newc > ../repack/ramdisk.cpio
+          cd ../repack
+          /tmp/magiskboot repack boot.img ../out/boot-kalashnikov-ofox-ts12-v71.img
+          cd ../..
+
+          SIZE=$(stat -c%s work/out/boot-kalashnikov-ofox-ts12-v71.img)
+          echo "Packed image size: ${SIZE} bytes"
+          if [ "$SIZE" -gt 33554432 ]; then
+            echo "ERROR: Image exceeds 32 MiB limit!"
+            exit 1
+          fi
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kalashnikov-kv66-ts12-v71
+          path: work/out/boot-kalashnikov-ofox-ts12-v71.img
+
+      - name: Publish GitHub Release (regular, never prerelease)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TITLE }}
+          prerelease: false
+          make_latest: "true"
+          files: work/out/boot-kalashnikov-ofox-ts12-v71.img
+          body: |
+            - **Base:** `${{ env.TAG_BASE }}` + `phy-generic.ko` from `${{ env.TAG_STAGE7 }}`
+            - **Change (USB-only):** Stop calling `generic_interrupt()` on masked/unhandled `USB_L1INTS` bit `0x100`; test write-1-to-clear on `0x100` once and log `IRQ_CNT` + `MUSB_EV` (first 25 events)
+            - **Status:** Compiled in CI only — not yet tested on X6831 hardware
