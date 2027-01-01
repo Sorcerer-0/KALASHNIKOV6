@@ -1,0 +1,36 @@
+name: Kalashnikov-Check-MUSB-GenIRQ
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-genirq:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect generic_interrupt, do_connection_work, and musb_pullup
+        run: |
+          set -euo pipefail
+          echo "=== generic_interrupt definition ==="
+          grep -rn -n "generic_interrupt(" drivers/misc/mediatek/usb/usb20/ || true
+          echo "=== musb_core.c around generic_interrupt ==="
+          python3 - << 'PYEOF'
+          from pathlib import Path
+          p = Path("drivers/misc/mediatek/usb/usb20/musb_core.c")
+          lines = p.read_text().splitlines()
+          for i, line in enumerate(lines, 1):
+              if "irqreturn_t generic_interrupt(" in line or "static irqreturn_t generic_interrupt(" in line:
+                  print(f"--- musb_core.c:{i} ---")
+                  for j in range(max(0, i-2), min(len(lines), i+45)):
+                      print(f"{j+1}: {lines[j]}")
+                  break
+          PYEOF
+          echo "=== do_connection_work around 'do nothing' ==="
+          grep -rn -C 12 "do nothing, usb_on" drivers/misc/mediatek/usb/usb20/ || true
+          echo "=== musb_pullup / musb_gadget_pullup ==="
+          grep -rn -C 15 "mt_usb_connect() on is_ready begin" drivers/misc/mediatek/usb/usb20/ || true
