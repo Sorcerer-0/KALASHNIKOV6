@@ -1,4 +1,4 @@
-name: Kalashnikov-MUSB-Fix-v73
+name: Kalashnikov-MUSB-Fix-v74
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ permissions:
   actions: read
 
 jobs:
-  fix-musb-irq-v73:
+  fix-musb-irq-v74:
     runs-on: ubuntu-latest
     steps:
       - name: Compute monotonic version (regular release, no prerelease)
@@ -37,7 +37,7 @@ jobs:
         with:
           path: ack/kernel_device_modules-6.6
 
-      - name: Patch mt_usb_interrupt in musb_core.c (invert unmasked L1INTS polarity bit 0x100)
+      - name: Patch mt_usb_interrupt in musb_core.c (clean generic_interrupt without INTRUSB pre-read)
         working-directory: ack/kernel_device_modules-6.6
         run: |
           python3 - << 'PYEOF'
@@ -60,53 +60,34 @@ jobs:
           \t}
 
           \tif (status == IRQ_NONE) {
-          \t\tstatic int none_cnt;
-          \t\tstatic int none_total;
-          \t\tstatic int l1p_fixed;
-          \t\tu32 raw_l1 = musb_readl(musb->mregs, USB_L1INTS);
-          \t\tu32 mask_l1 = musb_readl(mtk_musb->mregs, USB_L1INTM);
-          \t\tu32 pol_l1 = musb_readl(musb->mregs, USB_L1INTP);
-          \t\tu32 unmasked = raw_l1 & ~mask_l1;
-          \t\tu8 devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
-          \t\tu8 power = musb_readb(musb->mregs, MUSB_POWER);
-
-          \t\tnone_total++;
-          \t\tif (none_cnt < 10) {
-          \t\t\tDBG(0, "IRQ_NONE[%d] raw_l1=0x%x mask=0x%x pol=0x%x devctl=0x%x pwr=0x%x\\n",
-          \t\t\t    none_cnt, raw_l1, mask_l1, pol_l1, devctl, power);
-          \t\t\tnone_cnt++;
-          \t\t}
-          \t\tif (unmasked && !l1p_fixed) {
-          \t\t\tu32 new_pol = pol_l1 ^ unmasked;
-          \t\t\tu32 after_l1, after_p;
-          \t\t\tl1p_fixed = 1;
-          \t\t\tmusb_writel(musb->mregs, USB_L1INTP, new_pol);
-          \t\t\tafter_p = musb_readl(musb->mregs, USB_L1INTP);
-          \t\t\tafter_l1 = musb_readl(musb->mregs, USB_L1INTS);
-          \t\t\tDBG(0, "L1P_FIX before_l1=0x%x after_l1=0x%x before_p=0x%x after_p=0x%x\\n",
-          \t\t\t    raw_l1, after_l1, pol_l1, after_p);
-          \t\t\traw_l1 = after_l1;
-          \t\t}
-          \t\tif (none_total == 100 || none_total == 1000 || none_total == 10000) {
-          \t\t\tDBG(0, "IRQ_NONE_CNT=%d raw_l1=0x%x mask=0x%x pol=0x%x devctl=0x%x\\n",
-          \t\t\t    none_total, raw_l1, mask_l1, musb_readl(musb->mregs, USB_L1INTP), devctl);
-          \t\t}
-          \t\tif (raw_l1) {
-          \t\t\tif (none_total > 10)
-          \t\t\t\tusleep_range(500, 1000);
-          \t\t\tstatus = IRQ_HANDLED;
-          \t\t} else {
-          \t\t\tstatus = IRQ_HANDLED;
-          \t\t}
-          \t} else {
           \t\tstatic int ev_cnt;
-          \t\tif (ev_cnt < 25) {
-          \t\t\tDBG(0, "MUSB_L1_EV[%d] l1=0x%x devctl=0x%x pwr=0x%x\\n",
-          \t\t\t    ev_cnt, usb_l1_ints,
-          \t\t\t    musb_readb(musb->mregs, MUSB_DEVCTL),
-          \t\t\t    musb_readb(musb->mregs, MUSB_POWER));
-          \t\t\tev_cnt++;
+          \t\tstatic int idle_cnt;
+
+          \t\t/* Do NOT pre-read MUSB_INTRUSB/TX/RX (read-to-clear!) before generic_interrupt */
+          \t\tspin_lock_irqsave(&musb->lock, flags);
+          \t\ttmp_status = generic_interrupt(irq, musb);
+          \t\tspin_unlock_irqrestore(&musb->lock, flags);
+
+          \t\tif (tmp_status != IRQ_NONE) {
+          \t\t\tif (ev_cnt < 25) {
+          \t\t\t\tDBG(0, "GEN_EV[%d] devctl=0x%x pwr=0x%x raw_l1=0x%x\\n",
+          \t\t\t\t    ev_cnt,
+          \t\t\t\t    musb_readb(musb->mregs, MUSB_DEVCTL),
+          \t\t\t\t    musb_readb(musb->mregs, MUSB_POWER),
+          \t\t\t\t    musb_readl(musb->mregs, USB_L1INTS));
+          \t\t\t\tev_cnt++;
+          \t\t\t}
+          \t\t} else {
+          \t\t\tidle_cnt++;
+          \t\t\tif (idle_cnt == 1000 || idle_cnt == 10000) {
+          \t\t\t\tDBG(0, "GEN_IDLE=%d devctl=0x%x raw_l1=0x%x\\n",
+          \t\t\t\t    idle_cnt,
+          \t\t\t\t    musb_readb(musb->mregs, MUSB_DEVCTL),
+          \t\t\t\t    musb_readl(musb->mregs, USB_L1INTS));
+          \t\t\t}
+          \t\t\tusleep_range(200, 500);
           \t\t}
+          \t\tstatus = IRQ_HANDLED;
           \t}
 
           \treturn status;"""
@@ -292,7 +273,7 @@ jobs:
           make_latest: "true"
           body: |
             - Base: `kalashnikov-ts12-v69` (`boot-kalashnikov-ofox-ts12-v69.img`)
-            - Fix: XOR `USB_L1INTP` with unmasked `USB_L1INTS` bit (`0x200 ^ 0x100 = 0x300`) so `USB_L1INTS` drops cleanly from `0x100` to `0x000` and stops the IRQ #194 storm.
+            - Fix: Call `generic_interrupt()` directly when `status == IRQ_NONE` without pre-reading/clearing `MUSB_INTRUSB`, log `GEN_EV[0..24]` on real USB events, and sleep `200..500 us` only when idle.
             - Status: Compiled in CI only — not yet tested on X6831 hardware.
             - Reminder: backup `boot_a.img`, flash ONLY `boot_a`, unplug charger on first test boot, never touch `preloader`/`lk`/`nvram`.
           files: work/out/*.img
