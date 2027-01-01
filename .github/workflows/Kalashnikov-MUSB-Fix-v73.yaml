@@ -1,4 +1,4 @@
-name: Kalashnikov-MUSB-Fix-v72
+name: Kalashnikov-MUSB-Fix-v73
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ permissions:
   actions: read
 
 jobs:
-  fix-musb-irq-v72:
+  fix-musb-irq-v73:
     runs-on: ubuntu-latest
     steps:
       - name: Compute monotonic version (regular release, no prerelease)
@@ -37,7 +37,7 @@ jobs:
         with:
           path: ack/kernel_device_modules-6.6
 
-      - name: Patch mt_usb_interrupt in musb_core.c (L1INTP polarity fix + dump + storm throttle)
+      - name: Patch mt_usb_interrupt in musb_core.c (invert unmasked L1INTS polarity bit 0x100)
         working-directory: ack/kernel_device_modules-6.6
         run: |
           python3 - << 'PYEOF'
@@ -62,10 +62,11 @@ jobs:
           \tif (status == IRQ_NONE) {
           \t\tstatic int none_cnt;
           \t\tstatic int none_total;
-          \t\tstatic int l1p_tried;
+          \t\tstatic int l1p_fixed;
           \t\tu32 raw_l1 = musb_readl(musb->mregs, USB_L1INTS);
           \t\tu32 mask_l1 = musb_readl(mtk_musb->mregs, USB_L1INTM);
           \t\tu32 pol_l1 = musb_readl(musb->mregs, USB_L1INTP);
+          \t\tu32 unmasked = raw_l1 & ~mask_l1;
           \t\tu8 devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
           \t\tu8 power = musb_readb(musb->mregs, MUSB_POWER);
 
@@ -75,23 +76,15 @@ jobs:
           \t\t\t    none_cnt, raw_l1, mask_l1, pol_l1, devctl, power);
           \t\t\tnone_cnt++;
           \t\t}
-          \t\tif (!l1p_tried && pol_l1) {
+          \t\tif (unmasked && !l1p_fixed) {
+          \t\t\tu32 new_pol = pol_l1 ^ unmasked;
           \t\t\tu32 after_l1, after_p;
-          \t\t\tl1p_tried = 1;
-          \t\t\tmusb_writel(musb->mregs, USB_L1INTP, 0);
+          \t\t\tl1p_fixed = 1;
+          \t\t\tmusb_writel(musb->mregs, USB_L1INTP, new_pol);
           \t\t\tafter_p = musb_readl(musb->mregs, USB_L1INTP);
           \t\t\tafter_l1 = musb_readl(musb->mregs, USB_L1INTS);
-          \t\t\tDBG(0, "L1P_TEST before_l1=0x%x after_l1=0x%x before_p=0x%x after_p=0x%x\\n",
+          \t\t\tDBG(0, "L1P_FIX before_l1=0x%x after_l1=0x%x before_p=0x%x after_p=0x%x\\n",
           \t\t\t    raw_l1, after_l1, pol_l1, after_p);
-          \t\t\tDBG(0, "L1_DUMP a0=0x%x a4=0x%x a8=0x%x ac=0x%x b0=0x%x b4=0x%x b8=0x%x bc=0x%x\\n",
-          \t\t\t    musb_readl(musb->mregs, 0xa0),
-          \t\t\t    musb_readl(musb->mregs, 0xa4),
-          \t\t\t    musb_readl(musb->mregs, 0xa8),
-          \t\t\t    musb_readl(musb->mregs, 0xac),
-          \t\t\t    musb_readl(musb->mregs, 0xb0),
-          \t\t\t    musb_readl(musb->mregs, 0xb4),
-          \t\t\t    musb_readl(musb->mregs, 0xb8),
-          \t\t\t    musb_readl(musb->mregs, 0xbc));
           \t\t\traw_l1 = after_l1;
           \t\t}
           \t\tif (none_total == 100 || none_total == 1000 || none_total == 10000) {
@@ -101,6 +94,8 @@ jobs:
           \t\tif (raw_l1) {
           \t\t\tif (none_total > 10)
           \t\t\t\tusleep_range(500, 1000);
+          \t\t\tstatus = IRQ_HANDLED;
+          \t\t} else {
           \t\t\tstatus = IRQ_HANDLED;
           \t\t}
           \t} else {
@@ -297,7 +292,7 @@ jobs:
           make_latest: "true"
           body: |
             - Base: `kalashnikov-ts12-v69` (`boot-kalashnikov-ofox-ts12-v69.img`)
-            - Fix: Clear `USB_L1INTP` (`0x200` -> `0`) on first `IRQ_NONE`, dump `0xa0..0xbc`, and throttle threaded IRQ storm with `usleep_range(500, 1000)` if `raw_l1` stays non-zero.
+            - Fix: XOR `USB_L1INTP` with unmasked `USB_L1INTS` bit (`0x200 ^ 0x100 = 0x300`) so `USB_L1INTS` drops cleanly from `0x100` to `0x000` and stops the IRQ #194 storm.
             - Status: Compiled in CI only — not yet tested on X6831 hardware.
             - Reminder: backup `boot_a.img`, flash ONLY `boot_a`, unplug charger on first test boot, never touch `preloader`/`lk`/`nvram`.
           files: work/out/*.img
