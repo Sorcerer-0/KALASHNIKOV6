@@ -21,7 +21,7 @@ jobs:
           TS="12"
           LAST_V=$(gh release list --repo "${REPO}" --limit 200 --json tagName --jq '.[].tagName' \
             | grep -oE 'v[0-9]+' | sed 's/^v//' | sort -n | tail -n 1 || true)
-          NEXT_V=$((${LAST_V:-0} + 1 ))
+          NEXT_V=$(( ${LAST_V:-0} + 1 ))
           TAG="kalashnikov-ts${TS}-v${NEXT_V}"
           TITLE="Kalashnikov KV 6.6 Pre-Boot TS ${TS} (v${NEXT_V})"
           IMG_NAME="boot-kalashnikov-ofox-ts${TS}-v${NEXT_V}.img"
@@ -30,7 +30,7 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
           echo "img_name=${IMG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Computed: ${TITLE} (tag:${TAG})"
+          echo "Computed: ${TITLE} (tag: ${TAG})"
 
       - name: Install packing and strip tools
         run: |
@@ -39,7 +39,7 @@ jobs:
           sudo apt-get install -y -qq binutils-aarch64-linux-gnu cpio curl file git kmod lz4 python3 unzip xz-utils zstd
           git clone --depth=1 https://android.googlesource.com/platform/system/tools/mkbootimg /tmp/mkbootimg
 
-      - name: Download v69 base image and v68-stage7 artifact (.ko archive)
+      - name: Download v69 base image and v68-stage7 artifact
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -47,20 +47,15 @@ jobs:
           set -euo pipefail
           mkdir -p work/base work/stage7 work/s7_mods work/unpack work/ramdisk work/out
           gh release download kalashnikov-ts12-v69 --repo "${REPO}" --dir work/base --clobber
-          echo "=== Base files ==="
           ls -lh work/base
 
-          echo "Downloading artifact kalashnikov-kv66-ts12-v68-stage7 from run 53013573429..."
           gh run download 53013573429 --repo "${REPO}" --name kalashnikov-kv66-ts12-v68-stage7 --dir work/stage7
-          echo "=== Stage 7 artifact files ==="
           ls -lh work/stage7
 
-          # Copy any directly extracted .ko files
           find work/stage7 -name "*.ko" -exec cp -f {} work/s7_mods/ \;
 
-          # Extract any archives inside work/stage7
           for f in $(find work/stage7 -maxdepth 3 \( -name "*.tar*" -o -name "*.zip" \)); do
-            echo "Extracting: $f"
+            echo "Extracting $f"
             case "$f" in
               *.tar.gz|*.tgz) tar -xzf "$f" -C work/s7_mods ;;
               *.tar.xz)       tar -xJf "$f" -C work/s7_mods ;;
@@ -70,7 +65,6 @@ jobs:
             esac
           done
 
-          # Also handle nested tarballs if present
           for f in $(find work/s7_mods -maxdepth 3 \( -name "*.tar*" -o -name "*.zip" \)); do
             case "$f" in
               *.tar.gz|*.tgz) tar -xzf "$f" -C work/s7_mods ;;
@@ -82,18 +76,14 @@ jobs:
           done
 
           KO_COUNT=$(find work/s7_mods -name "*.ko" | wc -l)
-          echo "Extracted .ko count from v68-stage7: ${KO_COUNT}"
-          if [ "${KO_COUNT}" -lt 50 ]; then
-            echo "ERROR: Too few .ko files extracted from v68-stage7!"
-            find work/stage7 work/s7_mods -maxdepth 3 | head -n 40
-            exit 1
-          fi
+          echo "Extracted .ko count = ${KO_COUNT}"
+          test "${KO_COUNT}" -ge 50
 
       - name: Unpack v69 ramdisk, resolve Display + Touch deps, strip, and inject
         run: |
           set -euo pipefail
           BASE_IMG=$(find work/base -name "*.img" | head -n 1)
-          echo "Unpacking: ${BASE_IMG}"
+          echo "Unpacking ${BASE_IMG}"
 
           python3 /tmp/mkbootimg/unpack_bootimg.py \
             --boot_img "${BASE_IMG}" \
@@ -102,7 +92,7 @@ jobs:
 
           RD="work/unpack/ramdisk"
           FILE_TYPE=$(file -b "${RD}")
-          echo "Ramdisk type: ${FILE_TYPE}"
+          echo "Ramdisk type = ${FILE_TYPE}"
           pushd work/ramdisk >/dev/null
           if echo "${FILE_TYPE}" | grep -qi "gzip"; then
             RD_COMP="gzip"; gzip -dc "../unpack/ramdisk" | cpio -idm --quiet
@@ -115,14 +105,12 @@ jobs:
           fi
           popd >/dev/null
 
-          # Determine modules directory and expected vermagic
           MOD_DEST="work/ramdisk/lib/modules"
           BASE_VM=$(modinfo -F vermagic "${MOD_DEST}/musb_hdrc.ko")
-          echo "Expected vermagic: ${BASE_VM}"
+          echo "Expected vermagic = ${BASE_VM}"
 
-          # Resolve dependencies recursively and topologically sort load order
-          python3 - << 'PYEOF'
-          import os, subprocess, sys
+          cat > work/resolve_mods.py << 'PYEOF'
+          import subprocess, sys
           from pathlib import Path
 
           s7_root = Path("work/s7_mods")
@@ -131,10 +119,7 @@ jobs:
           def norm(name):
               return name.replace(".ko", "").replace("-", "_")
 
-          s7_map = {}
-          for p in s7_root.rglob("*.ko"):
-              s7_map[norm(p.name)] = p
-
+          s7_map = {norm(p.name): p for p in s7_root.rglob("*.ko")}
           existing = {norm(p.name): p for p in dest_root.glob("*.ko")}
 
           targets = [
@@ -147,9 +132,9 @@ jobs:
               "ilitek_i2c",
           ]
 
-          missing_targets = [t for t in targets if t not in s7_map]
-          if missing_targets:
-              print("ERROR: Missing target modules in v68-stage7:", missing_targets)
+          missing = [t for t in targets if t not in s7_map]
+          if missing:
+              print("MISSING TARGETS", missing)
               sys.exit(1)
 
           def get_deps(ko_path):
@@ -178,9 +163,129 @@ jobs:
           for t in targets:
               visit(t)
 
-          print("=== Resolved new modules in load order ===")
+          print("=== Resolved new modules ===")
           for m in order:
-              print(f"  {s7_map[m].name}  ({s7_map[m].stat().st_size // 1024} KB)")
+              sz = s7_map[m].stat().st_size // 1024
+              print(f"  {s7_map[m].name} ({sz} KB)")
 
           if unresolved:
-              print("WARNING: Unresolved deps (
+              print("UNRESOLVED DEPS =", sorted(unresolved))
+
+          with open("work/load_order.txt", "w") as f:
+              for m in order:
+                  f.write(f"{s7_map[m]}|{s7_map[m].name}\n")
+          PYEOF
+          python3 work/resolve_mods.py
+
+          : > work/insmod_lines.txt
+          while IFS='|' read -r SRC_KO KO_NAME; do
+            NEW_VM=$(modinfo -F vermagic "${SRC_KO}")
+            if [ "${NEW_VM}" != "${BASE_VM}" ]; then
+              echo "VERMAGIC MISMATCH ${KO_NAME} got=${NEW_VM}"
+              exit 1
+            fi
+            BEFORE_SZ=$(stat -c%s "${SRC_KO}")
+            cp -f "${SRC_KO}" "${MOD_DEST}/${KO_NAME}"
+            chmod 0644 "${MOD_DEST}/${KO_NAME}"
+            aarch64-linux-gnu-strip --strip-unneeded "${MOD_DEST}/${KO_NAME}"
+            AFTER_SZ=$(stat -c%s "${MOD_DEST}/${KO_NAME}")
+            echo "Added ${KO_NAME} ${BEFORE_SZ} -> ${AFTER_SZ}"
+            echo "    insmod /lib/modules/${KO_NAME}" >> work/insmod_lines.txt
+          done < work/load_order.txt
+
+          RC_FILE=$(grep -rl "musb_main.ko" work/ramdisk/init*.rc 2>/dev/null | head -n 1 || true)
+          if [ -z "${RC_FILE}" ]; then
+            RC_FILE=$(grep -rl "musb_hdrc.ko" work/ramdisk/init*.rc 2>/dev/null | head -n 1 || true)
+          fi
+          echo "Injecting into ${RC_FILE}"
+
+          cat > work/inject_rc.py << 'PYEOF'
+          import sys
+          from pathlib import Path
+
+          rc_path = Path(sys.argv[1])
+          lines = rc_path.read_text().splitlines()
+          insmods = Path("work/insmod_lines.txt").read_text().splitlines()
+
+          out = []
+          inserted = False
+          for line in lines:
+              out.append(line)
+              if not inserted and "musb_main.ko" in line:
+                  out.append("    # Display and Touch (M2)")
+                  out.extend(insmods)
+                  inserted = True
+
+          if not inserted:
+              out.append("")
+              out.append("on boot")
+              out.append("    # Display and Touch (M2)")
+              out.extend(insmods)
+
+          rc_path.write_text("\n".join(out) + "\n")
+          print("=== Updated RC tail ===")
+          for l in out[-35:]:
+              print(l)
+          PYEOF
+          python3 work/inject_rc.py "${RC_FILE}"
+
+          echo "=== Top 20 largest modules in ramdisk ==="
+          ls -lhS "${MOD_DEST}"/*.ko | head -n 20
+          echo "RD_COMP=${RD_COMP}" > work/rd_comp.env
+
+      - name: Repack boot image and verify 32 MiB limit
+        env:
+          IMG_NAME: ${{ steps.ver.outputs.img_name }}
+        run: |
+          set -euo pipefail
+          source work/rd_comp.env
+          echo "Repacking ramdisk with ${RD_COMP}"
+
+          pushd work/ramdisk >/dev/null
+          case "${RD_COMP}" in
+            gzip) find . | cpio -H newc -o --quiet | gzip -9 > ../unpack/ramdisk.new ;;
+            lz4)  find . | cpio -H newc -o --quiet | lz4 -l -12 --favor-decSpeed > ../unpack/ramdisk.new ;;
+            xz)   find . | cpio -H newc -o --quiet | xz --check=crc32 -9 > ../unpack/ramdisk.new ;;
+            none) find . | cpio -H newc -o --quiet > ../unpack/ramdisk.new ;;
+          esac
+          popd >/dev/null
+          mv -f work/unpack/ramdisk.new work/unpack/ramdisk
+
+          RD_SIZE=$(stat -c%s work/unpack/ramdisk)
+          echo "Compressed ramdisk size = ${RD_SIZE} bytes"
+
+          OUT_IMG="work/out/${IMG_NAME}"
+          python3 - "${OUT_IMG}" << 'PYEOF'
+          import shlex, subprocess, sys
+          out_img = sys.argv[1]
+          with open("work/unpack/mkbootimg.args") as f:
+              args = shlex.split(f.read())
+          subprocess.check_call(["python3", "/tmp/mkbootimg/mkbootimg.py"] + args + ["-o", out_img])
+          PYEOF
+
+          SIZE=$(stat -c%s "${OUT_IMG}")
+          echo "Final boot image size = ${SIZE} bytes ($((SIZE / 1024 / 1024)) MiB)"
+          if [ "${SIZE}" -gt 33554432 ]; then
+            echo "ERROR Image exceeds 32 MiB limit"
+            exit 1
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kalashnikov-kv66-ts${{ steps.ver.outputs.ts }}-v${{ steps.ver.outputs.ver }}
+          path: work/out/*.img
+
+      - name: Publish GitHub Release (regular release, no prerelease)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.title }}
+          prerelease: false
+          make_latest: "true"
+          body: |
+            - Base: `kalashnikov-ts12-v69` + Display & Touch modules from `kalashnikov-kv66-ts12-v68-stage7` (run `53013573429`, stripped with `aarch64-linux-gnu-strip --strip-unneeded`, exact `-4k-` `vermagic` verified).
+            - Target: **M2** — `spi_slave.ko`, `mtk_disp_notify.ko`, `mediatek-drm-gateic.ko`, `mediatek-drm-panel-drv.ko`, `panel-txd-ili7807s-vdo-90hz.ko`, `mediatek-drm.ko`, `ilitek_i2c.ko` + auto-resolved dependencies.
+            - Status: Compiled/packed in CI only — not yet tested on X6831 hardware.
+            - Reminder: backup `boot_a.img`, flash ONLY `boot_a`, unplug charger on first test boot, never touch `preloader`/`lk`/`nvram`.
+          files: work/out/*.img
