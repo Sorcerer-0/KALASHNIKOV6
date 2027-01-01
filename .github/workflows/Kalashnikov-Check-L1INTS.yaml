@@ -1,0 +1,20 @@
+name: Kalashnikov-Check-L1INTS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-l1ints:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Inspect USB_L1INTS / USB_L1INTM / USB_L1INTP bit definitions
+        run: |
+          set -euo pipefail
+          grep -rnE "USB_L1INT|TX_INT_STATUS|RX_INT_STATUS|USBCOM_INT_STATUS|QINT_STATUS|DMA_INT_STATUS|BIT\(8\)|0x100" \
+            drivers/misc/mediatek/usb/usb20/ --include="*.h" --include="*.c" | head -n 80 || true
